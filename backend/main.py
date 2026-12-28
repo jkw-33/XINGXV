@@ -57,8 +57,8 @@ def normalize_login(value: str) -> str:
     return value.strip().casefold()
 
 
-def digest_token(token: str) -> str:
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+def digest_token(token: str) -> bytes:
+    return hashlib.sha256(token.encode("utf-8")).digest()
 
 
 def password_matches(password_hash: str, password: str) -> bool:
@@ -163,8 +163,8 @@ class PostgresStore:
         try:
             with self.connect() as db:
                 row = db.execute(
-                    "INSERT INTO users (user_id, login_name, password_hash) VALUES (%s, %s, %s) "
-                    "ON CONFLICT (login_name) DO NOTHING RETURNING user_id, login_name, password_hash, created_at",
+                    "INSERT INTO users (user_id, username, password_hash) VALUES (%s, %s, %s) "
+                    "ON CONFLICT DO NOTHING RETURNING user_id, username, password_hash, created_at",
                     (uuid.uuid4(), login_name, password_hash),
                 ).fetchone()
                 return _row_user(row)
@@ -174,14 +174,14 @@ class PostgresStore:
     def find_user(self, login_name: str) -> User | None:
         with self.connect() as db:
             return _row_user(db.execute(
-                "SELECT user_id, login_name, password_hash, created_at FROM users WHERE login_name = %s",
+                "SELECT user_id, username, password_hash, created_at FROM users WHERE username = %s",
                 (login_name,),
             ).fetchone())
 
     def get_user(self, user_id: str) -> User | None:
         with self.connect() as db:
             return _row_user(db.execute(
-                "SELECT user_id, login_name, password_hash, created_at FROM users WHERE user_id = %s",
+                "SELECT user_id, username, password_hash, created_at FROM users WHERE user_id = %s",
                 (user_id,),
             ).fetchone())
 
@@ -189,8 +189,8 @@ class PostgresStore:
         try:
             with self.connect() as db:
                 row = db.execute(
-                    "UPDATE users SET login_name = COALESCE(%s, login_name), password_hash = COALESCE(%s, password_hash) "
-                    "WHERE user_id = %s RETURNING user_id, login_name, password_hash, created_at",
+                    "UPDATE users SET username = COALESCE(%s, username), password_hash = COALESCE(%s, password_hash) "
+                    "WHERE user_id = %s RETURNING user_id, username, password_hash, created_at",
                     (login_name, password_hash, user.user_id),
                 ).fetchone()
                 return _row_user(row)
@@ -209,7 +209,7 @@ class PostgresStore:
     def session_user(self, token_digest: str) -> SessionUser | None:
         with self.connect() as db:
             row = db.execute(
-                "SELECT s.session_id, u.user_id, u.login_name, u.password_hash, u.created_at "
+                "SELECT s.session_id, u.user_id, u.username, u.password_hash, u.created_at "
                 "FROM sessions s JOIN users u ON u.user_id = s.user_id "
                 "WHERE s.token_digest = %s AND s.revoked_at IS NULL AND s.expires_at > CURRENT_TIMESTAMP",
                 (token_digest,),
