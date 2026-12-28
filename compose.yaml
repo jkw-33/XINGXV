@@ -43,6 +43,12 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    environment:
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
+      SILICONFLOW_BASE_URL: ${SILICONFLOW_BASE_URL:-https://api.siliconflow.cn/v1}
+      XINGXV_LLM_MODEL_ID: ${XINGXV_LLM_MODEL_ID:-deepseek-ai/DeepSeek-V4-Flash}
+      XINGXV_EMBEDDING_MODEL_ID: ${XINGXV_EMBEDDING_MODEL_ID:-Qwen/Qwen3-Embedding-8B}
+      XINGXV_EMBEDDING_DIMENSIONS: ${XINGXV_EMBEDDING_DIMENSIONS:-4096}
     volumes:
       - db_client:/client:ro
     healthcheck:

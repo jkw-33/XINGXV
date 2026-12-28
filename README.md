@@ -11,6 +11,8 @@ XINGXV 是为桌面浏览器设计的单日步行规划器。目标是让用户�
 ```sh
 git clone https://github.com/jkw-33/XINGXV.git
 cd XINGXV
+copy .env.example .env
+# edit .env and fill SILICONFLOW_API_KEY
 docker compose up -d --build
 docker compose ps
 ```
@@ -32,3 +34,7 @@ docker compose ps
 ## 后续交付目标
 
 每套部署独立保存账户与数据。同一套部署内可以注册多个账户，共用校园，私人行程与记忆按账户隔离。模型配置可选，真实行程可能随用户发起的 AI 请求发送给所配置的服务。纯手动规划无需模型。
+
+## 模型配置
+
+模型服务统一使用硅基流动的 OpenAI 兼容接口。复制 \`.env.example\` 为 \`.env\`，只填写 \`SILICONFLOW_API_KEY\` 即可。默认模型已经写入配置，分别是 \`deepseek-ai/DeepSeek-V4-Flash\` 和 \`Qwen/Qwen3-Embedding-8B\`，向量维度为 4096。\`.env\` 不会提交到 Git。当前初始化页面不主动调用模型，后续 AI 功能会复用这些变量。
