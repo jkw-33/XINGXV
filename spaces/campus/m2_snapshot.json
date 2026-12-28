@@ -1,0 +1,47 @@
+{
+  "space_id": "campus",
+  "snapshot_id": "campus-m2-001",
+  "timezone": "Asia/Shanghai",
+  "canvas": {"width": 1080, "height": 764, "unit": "local"},
+  "source": {"kind": "machine_fixture", "path": "spaces/campus/m2_snapshot.json", "version": "m2-001"},
+  "calibration": {
+    "method": "north_gate_to_main_cathedral",
+    "basis_length_mm": 200000,
+    "basis_duration_seconds": 120,
+    "basis_nodes": ["north-gate-arrival", "main-cathedral-arrival"],
+    "basis_edges": ["road-north-cathedral"],
+    "length_precision": "1 mm"
+  },
+  "nodes": [
+    {"node_id": "north-gate-arrival", "x": 80, "y": 100, "type": "arrival", "allows_waiting": true},
+    {"node_id": "main-cathedral-arrival", "x": 280, "y": 100, "type": "arrival", "allows_waiting": true}
+  ],
+  "edges": [
+    {
+      "edge_id": "road-north-cathedral",
+      "from_node": "north-gate-arrival",
+      "to_node": "main-cathedral-arrival",
+      "geometry": [[80, 100], [180, 100], [280, 100]],
+      "length_mm": 200000,
+      "travel_time_seconds": 120,
+      "time_source": "calibrated_fixture",
+      "snapshot_id": "campus-m2-001",
+      "status": "open"
+    },
+    {
+      "edge_id": "road-cathedral-north",
+      "from_node": "main-cathedral-arrival",
+      "to_node": "north-gate-arrival",
+      "geometry": [[280, 100], [180, 100], [80, 100]],
+      "length_mm": 200000,
+      "travel_time_seconds": 120,
+      "time_source": "calibrated_fixture",
+      "snapshot_id": "campus-m2-001",
+      "status": "open"
+    }
+  ],
+  "locations": [
+    {"location_id": "north-gate", "name": "北门", "arrival_node": "north-gate-arrival", "status": "open"},
+    {"location_id": "main-cathedral", "name": "主教", "arrival_node": "main-cathedral-arrival", "status": "open"}
+  ]
+}
