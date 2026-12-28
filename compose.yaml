@@ -1,0 +1,70 @@
+services:
+  credentials:
+    image: python:3.12-slim-bookworm
+    network_mode: none
+    volumes:
+      - db_admin:/admin
+      - db_client:/client
+    command:
+      - python
+      - -c
+      - |
+        import secrets
+        from pathlib import Path
+        for directory in ("/admin", "/client"):
+            path = Path(directory) / "password"
+            if not path.exists():
+                temp = path.with_suffix(".tmp")
+                temp.write_text(secrets.token_hex(32))
+                temp.chmod(0o444)
+                temp.replace(path)
+
+  db:
+    image: pgvector/pgvector:pg17
+    depends_on:
+      credentials:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_DB: xingxv
+      POSTGRES_PASSWORD_FILE: /admin/password
+    volumes:
+      - db_data:/var/lib/postgresql/data
+      - db_admin:/admin:ro
+      - db_client:/client:ro
+      - ./backend/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "xingxv"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: ./backend
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - db_client:/client:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4)"]
+      interval: 5s
+      timeout: 6s
+      retries: 12
+
+  web:
+    build: ./frontend
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${XINGXV_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/v1/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  db_data:
+  db_admin:
+  db_client:
