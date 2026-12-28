@@ -1,0 +1,33 @@
+# Local settings and private keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Generated dependencies and build output
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+node_modules/
+dist/
+coverage/
+
+# Local runtime and personal data
+/pgdata/
+/runtime/
+/backups/
+*.log
+*.sqlite*
+*.dump
+
+# Editor state
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
