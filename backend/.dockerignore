@@ -2,3 +2,5 @@
 !requirements.txt
 !main.py
 !model_gateway.py
+!app/
+!app/**
