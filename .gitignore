@@ -25,6 +25,7 @@ coverage/
 *.log
 *.sqlite*
 *.dump
+/worktrees/
 
 # Editor state
 .idea/
