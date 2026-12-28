@@ -37,4 +37,4 @@ docker compose ps
 
 ## 模型配置
 
-模型服务统一使用硅基流动的 OpenAI 兼容接口。复制 \`.env.example\` 为 \`.env\`，只填写 \`SILICONFLOW_API_KEY\` 即可。默认模型已经写入配置，分别是 \`deepseek-ai/DeepSeek-V4-Flash\` 和 \`Qwen/Qwen3-Embedding-8B\`，向量维度为 4096。\`.env\` 不会提交到 Git。当前初始化页面不主动调用模型，后续 AI 功能会复用这些变量。
+模型服务统一使用硅基流动的 OpenAI 兼容接口。复制 `.env.example` 为 `.env`，只填写 `SILICONFLOW_API_KEY` 即可。默认模型已经写入配置，分别是 `deepseek-ai/DeepSeek-V4-Flash` 和 `Qwen/Qwen3-Embedding-8B`，向量维度为 4096。`.env` 不会提交到 Git。当前初始化页面不主动调用模型，后续 AI 功能会复用这些变量。
