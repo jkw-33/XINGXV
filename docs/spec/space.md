@@ -26,3 +26,11 @@
 2. 已核实可走的连通分量与已知隔离区可显式共存。待核实的连接不能参与计算，也不能单凭未知连接断言无解。区分明确关闭、开放未知和无需开放限制。
 3. 发布不可变包后原子切换数据库默认指针。回滚只改指针，保留原数据与渲染资源。同一实体跨快照沿用 ID，不得把已移除 ID 分配给其他地点。地点消失时重新校验偏好并提示用户。
 4. M2 证据含有效加载、A/B 分别读取与回滚、损坏包拒绝、宿舍区连通、环湖不穿水面及标定往返测试。
+
+## M2 纯 Python 实现
+
+`backend/planner/space.py` 提供无数据库、无 HTTP、无系统时钟的 `GraphSnapshot`、`Node`、`Edge`、`Location` 与 `dijkstra`。快照使用本地平面坐标和有向边。每个地点只有一个 `arrival_node`。边保存 `edge_id`、折线几何、整数毫米长度、耗时、耗时来源和 `snapshot_id`。`closed` 边不会参与计算，`unknown` 边在可能影响结论时返回 `data_gap`。
+
+`dijkstra(graph, start, goal)` 返回节点序列、边序列、毫米距离、整数秒耗时和 `reachable`、`unreachable` 或 `data_gap` 状态。堆排序以耗时、距离、边 ID 序列、节点 ID 序列稳定决胜。`route_matrix` 对输入地点 ID 排序后逐对计算，重复输入得到相同结果。
+
+`spaces/campus/m2_snapshot.json` 是可读机器 fixture。北门到主教使用 `road-north-cathedral`，标定长度 200000 毫米、耗时 120 秒，边反向也明确建模。`calibration.basis_edges`、来源版本和快照 ID 绑定该基准，替换参考插画不会重算旧包。`reference.svg` 仍然只作布局参考。
