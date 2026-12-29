@@ -33,4 +33,13 @@
 
 `dijkstra(graph, start, goal)` 返回节点序列、边序列、毫米距离、整数秒耗时和 `reachable`、`unreachable` 或 `data_gap` 状态。堆排序以耗时、距离、边 ID 序列、节点 ID 序列稳定决胜。`route_matrix` 对输入地点 ID 排序后逐对计算，重复输入得到相同结果。
 
-`spaces/campus/m2_snapshot.json` 是可读机器 fixture。北门到主教使用 `road-north-cathedral`，标定长度 200000 毫米、耗时 120 秒，边反向也明确建模。`calibration.basis_edges`、来源版本和快照 ID 绑定该基准，替换参考插画不会重算旧包。`reference.svg` 仍然只作布局参考。
+### 本地候选数据
+
+[校园样例](../../spaces/campus/m2_snapshot.json) 使用 `schema_version = 1`、空间 `campus`、规范 UUID 字符串 `snapshot_id` 和独立的 `source.version`。当前版本 `m2-002` 是脱敏测试数据。道路连接和开放条件都是样例约定，不代表实地核实结果。参考图仅用于对齐，运行时不解析插画。
+
+- `locations` 数组中每项都有 `location_id`、`name`、`aliases`、`category`、`label`、`arrival_node` 和 `status`。每个到达节点只分给一个地点。主教学楼用 `main-teaching-building`，别名含“主教”。“食堂”匹配三个候选，“宿舍”匹配 1 至 10 号宿舍楼。星月湖的标签在湖面，到达点位于西岸 (641, 603)。
+- 样例统一使用 `access` 声明所有日期、日内 [0, 86400) 可进入且允许恰好闭馆时离场，来源为 `machine_fixture`。地点和道路分别保存静态 `status`。加载器拒绝不支持的分时规则，不能据此推断真实营业时间。
+- 北门 `north-gate` (516, 51) 经北环路口 (516, 63) 到主教学楼北侧 (516, 105)。`calibration.basis_length_units` 为 54，`basis_nodes` 和 `basis_edges` 按去程排列。两段为 44444 和 155556 毫米，往返各 200000 毫米、120 秒。估算边的 `travel_time_seconds` 是单独走该边时向上取整的秒数。寻路时每毫米累计 3/5000 秒，整段结束才向上取整，避免把两段的 27 和 94 秒直接相加。
+- 样例中每条路有独立反向边。环湖路保留四段岸边折线，转向必须经过路网节点。候选校验使用当前布局中湖岸二次曲线控制点的凸包作为保守禁区，逐线段检查是否触及禁区或穿过已建模目的建筑的占地区域。此检查可能排除贴岸小路，不覆盖全校其他建筑。
+
+[加载器](../../backend/planner/loader.py) 的 `load_snapshot(raw: dict) -> GraphSnapshot` 只接受上述静态候选格式，检查字段、引用、几何、代价、双向标定及必要地点往返可达性，失败抛出带文件与字段或实体信息的 `ValueError`。返回对象与输入字典分离，可在内存中同时读取多个版本。文件摘要核验、发布记录、跨账户读取和数据库指针切换仍属部署验收范围。本地运行 `python -m unittest discover -s backend/tests/planner` 检查样例和坏包。
