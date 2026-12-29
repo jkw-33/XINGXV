@@ -12,13 +12,27 @@ END
 $$;
 ALTER ROLE xingxv_api PASSWORD :'client_password';
 
+\set publisher_password `cat /publisher/password`
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xingxv_publisher') THEN
+        CREATE ROLE xingxv_publisher LOGIN;
+    END IF;
+END
+$$;
+ALTER ROLE xingxv_publisher PASSWORD :'publisher_password';
+
 \ir migrations/001_initial.sql
+\ir migrations/002_snapshots.sql
 
 BEGIN;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM xingxv_api;
 GRANT USAGE ON SCHEMA public TO xingxv_api;
-GRANT SELECT ON spaces, schema_migrations TO xingxv_api;
+GRANT SELECT ON spaces, schema_migrations, space_snapshots TO xingxv_api;
+GRANT USAGE ON SCHEMA public TO xingxv_publisher;
+GRANT SELECT, UPDATE (default_snapshot_id, updated_at) ON spaces TO xingxv_publisher;
+GRANT SELECT, INSERT ON space_snapshots TO xingxv_publisher;
 GRANT SELECT, INSERT, UPDATE ON users, sessions TO xingxv_api;
 COMMIT;
 SELECT pg_advisory_unlock(76041410);

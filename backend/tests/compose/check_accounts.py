@@ -36,7 +36,19 @@ def check(port: int) -> None:
         assert bob.patch("me", json={"login_name": data["login_name"]}).status_code == 409
         assert alice.get("me").json()["user"] == first
         assert alice.get("spaces").json() == bob.get("spaces").json()
-        assert alice.get("spaces/campus").status_code == 200
+        campus = alice.get("spaces/campus").json()
+        assert campus == bob.get("spaces/campus").json()
+        ref = {"space_id": "campus", "snapshot_id": campus["snapshot_id"]}
+        path = "spaces/campus/snapshots/" + ref["snapshot_id"]
+        package = alice.get(path).json()
+        assert package == bob.get(path).json()
+        assert package["package_sha256"] == campus["package_sha256"]
+        assert alice.get(path.replace("campus", "unknown")).status_code == 404
+        matches = bob.get("places", params={**ref, "q": "食堂"}).json()
+        assert len(matches["items"]) == 3
+        assert matches["snapshot_id"] == ref["snapshot_id"]
+        assert matches["access"]["source"] == "machine_fixture"
+        assert alice.get("places", params={**ref, "q": "主教"}).json()["items"][0]["name"] == "主教学楼"
         assert alice.get("model/config").json()["configured"] is False
         # Two active sessions submit different replacements for the same old password.
         passwords = [secrets.token_urlsafe(16), secrets.token_urlsafe(16)]
@@ -58,6 +70,8 @@ def check(port: int) -> None:
         for client in (alice, bob):
             assert client.post("auth/logout").status_code == 204
             assert client.get("me").status_code == 401
+        assert alice.get(path).status_code == 401
+        assert alice.get("places", params=ref).status_code == 401
         print("PASS: same-origin, account isolation, shared campus, password rotation, logout")
 
 

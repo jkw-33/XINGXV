@@ -4,3 +4,7 @@
 !model_gateway.py
 !app/
 !app/**
+!planner/
+!planner/**
+**/__pycache__/
+**/*.pyc

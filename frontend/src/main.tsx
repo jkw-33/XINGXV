@@ -77,6 +77,7 @@ function App() {
   const [account, setAccount] = useState<Account | null>(null);
   const [busy, setBusy] = useState(true);
   const [sessionError, setSessionError] = useState("");
+  const [snapshot, setSnapshot] = useState("");
   const [health, setHealth] = useState<HealthState>("checking");
   const [healthMessage, setHealthMessage] = useState("");
   const [modelConfig, setModelConfig] = useState<ModelConfig | null>(null);
@@ -88,6 +89,7 @@ function App() {
   const restoreSession = useCallback(async () => {
     const request = sequence.next();
     setBusy(true);
+    setSnapshot("");
     setSessionError("");
     setModelConfig(null);
     try {
@@ -105,6 +107,7 @@ function App() {
   const logout = async () => {
     sequence.invalidate();
     setBusy(true);
+    setSnapshot("");
     setModelConfig(null);
     try {
       await api.logout();
@@ -121,8 +124,15 @@ function App() {
     if (busy) return;
     const request = sequence.next();
     setHealth("checking"); setModelLoading(true); setHealthMessage(""); setModelError("");
-    const [healthResult, modelResult] = await Promise.allSettled([api.health(), account ? api.modelConfig() : Promise.resolve(null)]);
+    const [healthResult, modelResult, campusResult] = await Promise.allSettled([
+      api.health(), account ? api.modelConfig() : null, account ? api.campus() : null,
+    ]);
     if (!sequence.isCurrent(request)) return;
+    if (campusResult.status === "fulfilled" && campusResult.value) {
+      setSnapshot("v" + campusResult.value.snapshot_version);
+    } else {
+      setSnapshot("");
+    }
     if (healthResult.status === "fulfilled" && healthResult.value.status === "ok") {
       setHealth("ready");
     } else {
@@ -139,11 +149,22 @@ function App() {
     setModelLoading(false);
   }, [sequence, account, busy]);
 
-  useEffect(() => { void restoreSession(); }, [restoreSession]);
+  useEffect(() => {
+    void restoreSession();
+    // Refresh on focus separately so an account switch in another tab is noticed.
+    return () => sequence.invalidate();
+  }, [restoreSession, sequence]);
+  useEffect(() => {
+    if (busy || sessionDialog) return;
+    const onFocus = () => void restoreSession();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [busy, sessionDialog, restoreSession]);
   useEffect(() => {
     void loadDiagnostics();
   }, [loadDiagnostics, sequence]);
 
+  const snapshotLabel = account ? snapshot || "暂不可用" : "登录后查看";
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand-lockup"><span className="brand-mark" aria-hidden="true">X</span><div><strong>XINGXV</strong><span>桌面工作台</span></div></div>
@@ -158,10 +179,10 @@ function App() {
       <aside className="sidebar"><div className="sidebar-heading"><p className="eyebrow">导航</p><h1>我的工作台</h1></div><nav aria-label="工作区导航"><a className="nav-item active" href="#overview"><span>⌂</span>总览</a><a className="nav-item" href="#map"><span>◇</span>地图空间</a><a className="nav-item" href="#draft"><span>✎</span>草稿</a><a className="nav-item" href="#timeline"><span>◷</span>时间轴</a><a className="nav-item" href="#memory"><span>▱</span>记忆</a><a className="nav-item" href="#plan"><span>↗</span>方案</a></nav><div className="sidebar-footer"><span className="health-mini-dot" />{health === "ready" ? "本地服务正常" : health === "checking" ? "检查服务中" : "等待本地服务"}</div></aside>
       <section className="content" id="overview"><div className="content-heading"><div><p className="eyebrow">工作台总览</p><h1>把想法整理成可确认的计划</h1><p className="lede">从空间快照开始，逐步完善草稿。每次变更都保留版本，便于回看与确认。</p></div><button className="secondary-button" type="button" disabled={busy} onClick={() => void restoreSession()}>重新检查</button></div>
         <HealthCard health={health} error={healthMessage} />
-        <div className="dashboard-grid"><div className="column"><Panel eyebrow="当前空间" title="地图空间"><div className="map-placeholder" id="map"><span className="map-grid" aria-hidden="true" /><div><strong>校园地图区域</strong><p>这里将承载地点候选、开放规则和空间快照。当前仅展示边界，不接入在线地图。</p></div></div><div className="version-row"><span>快照</span><strong>待发布</strong><span className="muted">只读基线</span></div></Panel><Panel eyebrow="输入与对话" title="草稿"><div id="draft" className="empty-state"><span className="empty-icon" aria-hidden="true">✎</span><div><strong>还没有草稿</strong><p>对话输入和结构化字段会在这里形成可确认的草稿版本。</p></div><span className="version-chip">v0</span></div></Panel><Panel eyebrow="可视化区域" title="时间轴"><div id="timeline" className="timeline-placeholder"><span>规划生成后，时间段和手动反馈会按版本排列。</span><div className="timeline-line"><i /><i /><i /></div></div></Panel></div><div className="column"><ModelCard config={modelConfig} loading={modelLoading} error={modelError} /><Panel eyebrow="长期偏好" title="记忆"><div id="memory" className="empty-state compact"><span className="empty-icon" aria-hidden="true">▱</span><div><strong>记忆由你确认</strong><p>候选记忆需要单独确认，不会从模型输出直接写入。</p></div></div></Panel><Panel eyebrow="结果与解释" title="方案"><div id="plan" className="empty-state compact"><span className="empty-icon" aria-hidden="true">↗</span><div><strong>等待确认后的规划</strong><p>方案、风险和解释会绑定草稿版本与空间快照。</p></div><span className="version-chip">v0</span></div></Panel></div></div>
+        <div className="dashboard-grid"><div className="column"><Panel eyebrow="当前空间" title="地图空间"><div className="map-placeholder" id="map"><span className="map-grid" aria-hidden="true" /><div><strong>校园地图区域</strong><p>这里将承载地点候选、开放规则和空间快照。当前仅展示边界，不接入在线地图。</p></div></div><div className="version-row"><span>快照</span><strong>{snapshotLabel}</strong><span className="muted">只读基线</span></div></Panel><Panel eyebrow="输入与对话" title="草稿"><div id="draft" className="empty-state"><span className="empty-icon" aria-hidden="true">✎</span><div><strong>还没有草稿</strong><p>对话输入和结构化字段会在这里形成可确认的草稿版本。</p></div><span className="version-chip">v0</span></div></Panel><Panel eyebrow="可视化区域" title="时间轴"><div id="timeline" className="timeline-placeholder"><span>规划生成后，时间段和手动反馈会按版本排列。</span><div className="timeline-line"><i /><i /><i /></div></div></Panel></div><div className="column"><ModelCard config={modelConfig} loading={modelLoading} error={modelError} /><Panel eyebrow="长期偏好" title="记忆"><div id="memory" className="empty-state compact"><span className="empty-icon" aria-hidden="true">▱</span><div><strong>记忆由你确认</strong><p>候选记忆需要单独确认，不会从模型输出直接写入。</p></div></div></Panel><Panel eyebrow="结果与解释" title="方案"><div id="plan" className="empty-state compact"><span className="empty-icon" aria-hidden="true">↗</span><div><strong>等待确认后的规划</strong><p>方案、风险和解释会绑定草稿版本与空间快照。</p></div><span className="version-chip">v0</span></div></Panel></div></div>
       </section>
     </main>
-    <footer className="app-footer"><span>XINGXV · 本地工作台基线</span><span>空间 campus · 快照 待发布</span></footer>
+    <footer className="app-footer"><span>XINGXV · 本地工作台基线</span><span>空间 campus · 快照 {snapshotLabel}</span></footer>
     {sessionDialog && <SessionDialog onSuccess={(user) => {
       sequence.invalidate();
       setAccount(user);

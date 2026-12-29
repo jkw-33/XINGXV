@@ -2,7 +2,7 @@
 
 XINGXV 是为桌面浏览器设计的单日步行规划器。目标是让用户用自然语言或表单安排事项，确认草稿后获得一条标明步行、等待与风险的推荐行程。
 
-**当前提供本机多用户账户和桌面工作台骨架。** 可注册、登录、刷新恢复会话、退出并查看服务状态。改名、改密通过[账户 API](docs/backend-m1.md) 验证。地图交互与行程规划尚未开放。[校园参考底图](spaces/campus/reference.svg) 只用于对齐，不能用于现场导航。
+**当前提供本机多用户账户和桌面工作台骨架。** 可注册、登录、刷新恢复会话、退出并查看服务状态。改名、改密通过[账户 API](docs/backend-m1.md) 验证。登录后可读取[校园快照和地点候选](docs/spec/api.md)，内置路网含 17 个地点，北门到主教学楼按 200 米、120 秒标定。开放时间和道路是样例约定，地图交互与行程规划尚未开放。[校园参考底图](spaces/campus/reference.svg) 只用于对齐，不能用于现场导航。
 
 ## 本地启动
 
@@ -15,11 +15,11 @@ docker compose up -d --build
 docker compose ps
 ```
 
-打开 [本地运行检查](http://127.0.0.1:8080/)。[健康检查](http://127.0.0.1:8080/api/v1/health) 正常时返回 `{"status":"ok"}`。凭据初始化和数据库迁移容器 credentials、migrate 成功退出属于正常行为。查看故障日志可运行 `docker compose logs --tail=50 db migrate api web`。
+打开 [本地运行检查](http://127.0.0.1:8080/)。[健康检查](http://127.0.0.1:8080/api/v1/health) 正常时返回 `{"status":"ok"}`。凭据、迁移及校园初始化容器 credentials、migrate、campus 成功退出属于正常行为。查看故障日志可运行 `docker compose logs --tail=50 db migrate campus api web`。
 
 仅 Web 端口绑定回环地址。如遇端口占用，可参照 [.env.example](.env.example) 在仓库根目录的 `.env` 指定 `XINGXV_PORT` 并重新启动。同机部署多个副本时还需为每个副本设置不同的 `COMPOSE_PROJECT_NAME`，避免同名卷被共用。
 
-运行 `docker compose down` 停止服务并保留数据。数据库和两组随机凭据使用配套的命名卷，备份与恢复时应一起处理。启动时运行[数据库迁移](backend/init.sql)，支持旧版仅含空间标识的数据卷，失败时阻止 API 启动。升级前备份现有数据。
+运行 `docker compose down` 停止服务并保留数据。数据库和三组随机凭据使用配套的命名卷，备份与恢复时应一起处理。启动时运行[数据库迁移](backend/init.sql)，支持旧版仅含空间标识的数据卷，失败时阻止 API 启动。升级前备份现有数据。
 
 ## 本机联调检查
 

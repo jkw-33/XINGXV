@@ -71,6 +71,7 @@ export type Account = { user_id: string; login_name: string; created_at: string 
 type Session = { user: Account };
 
 export const api = {
+  campus: () => apiFetch<{ snapshot_id: string; snapshot_version: number }>("/spaces/campus"),
   me: () => apiFetch<Session>("/me"),
   authenticate: (mode: "register" | "login", login_name: string, password: string) =>
     apiFetch<Session>("/auth/" + mode, {

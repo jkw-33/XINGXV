@@ -42,4 +42,15 @@
 - 北门 `north-gate` (516, 51) 经北环路口 (516, 63) 到主教学楼北侧 (516, 105)。`calibration.basis_length_units` 为 54，`basis_nodes` 和 `basis_edges` 按去程排列。两段为 44444 和 155556 毫米，往返各 200000 毫米、120 秒。估算边的 `travel_time_seconds` 是单独走该边时向上取整的秒数。寻路时每毫米累计 3/5000 秒，整段结束才向上取整，避免把两段的 27 和 94 秒直接相加。
 - 样例中每条路有独立反向边。环湖路保留四段岸边折线，转向必须经过路网节点。候选校验使用当前布局中湖岸二次曲线控制点的凸包作为保守禁区，逐线段检查是否触及禁区或穿过已建模目的建筑的占地区域。此检查可能排除贴岸小路，不覆盖全校其他建筑。
 
-[加载器](../../backend/planner/loader.py) 的 `load_snapshot(raw: dict) -> GraphSnapshot` 只接受上述静态候选格式，检查字段、引用、几何、代价、双向标定及必要地点往返可达性，失败抛出带文件与字段或实体信息的 `ValueError`。返回对象与输入字典分离，可在内存中同时读取多个版本。文件摘要核验、发布记录、跨账户读取和数据库指针切换仍属部署验收范围。本地运行 `python -m unittest discover -s backend/tests/planner` 检查样例和坏包。
+[加载器](../../backend/planner/loader.py) 的 `load_snapshot(raw: dict) -> GraphSnapshot` 只接受上述静态候选格式，检查字段、引用、几何、代价、双向标定及必要地点往返可达性，失败抛出带文件与字段或实体信息的 `ValueError`。返回对象与输入字典分离，可在内存中同时读取多个版本。本地运行 `python -m unittest discover -s backend/tests/planner` 检查样例和坏包。
+
+## 实例内发布与固定版本
+
+Compose 的 campus 初始化任务使用独立角色，读取只读的校园目录。每个 JSON 对应一个同名 `.sha256` 文件，摘要基于按键名排序、紧凑分隔、保留非 ASCII 字符的 UTF-8 JSON，忽略排版及换行。摘要用于发现意外改动，目录须由部署者维护。发布前检查摘要、路网与已有地点类别。相同快照 ID 不得绑定新内容。同类地点仍须人工核对实体身份。当前包只提供几何、标签与通行约定，正式展示资源待审稿。
+
+启动只在无默认指针时选取内置包。通过校验的内容、版本、发布时间与摘要写入数据库，普通用户只有读权限。发布新包时使用新 UUID，并同步更新每条边的归属，保留旧版。管理员将候选文件放在本地校园目录后可显式运行以下命令，替换文件名或已发布 UUID。回滚不改写历史包，重启不覆盖已选版本。
+
+    docker compose run --rm --no-deps campus python -m app.campus --publish /campus/candidate.json
+    docker compose run --rm --no-deps campus python -m app.campus --activate 35263238-bd89-4a21-8305-cd90f505fe74
+
+[数据库实测](../../backend/tests/database/test_snapshots.py) 覆盖 A/B 发布与固定读取、回滚、重复初始化、损坏包和错误引用。每次读取核对存储内容与版本摘要，指针切换和发布同事务提交。

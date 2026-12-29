@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException
 
 from app.auth_guards import AuthRateLimiter, same_origin_write, secure_transport, source_address
+from app.campus import read_snapshot
 from model_gateway import ModelSettings
 
 app = FastAPI(title="XINGXV", docs_url=None, redoc_url=None, openapi_url=None)
@@ -315,7 +316,7 @@ def get_store() -> MemoryStore | PostgresStore:
 
 def _error_response(request: Request, status: int, code: str, message: str, *, headers=None) -> JSONResponse:
     resource = request.scope["path"].removeprefix("/api/v1/").split("/", 1)[0]
-    stages = {"auth": "auth", "me": "auth", "spaces": "spaces", "model": "model", "health": "health"}
+    stages = {"auth": "auth", "me": "auth", "spaces": "spaces", "places": "spaces", "model": "model", "health": "health"}
     return JSONResponse(
         status_code=status,
         headers=headers,
@@ -505,17 +506,46 @@ def spaces(session: SessionUser = Depends(current_session)) -> dict[str, Any]:
         raise ApiError(503, "storage_unavailable", "空间服务暂不可用") from exc
 
 
-@app.get("/api/v1/spaces/{space_id}")
-def space(space_id: str, session: SessionUser = Depends(current_session)) -> dict[str, str]:
-    del session
+def _snapshot(space_id: str, snapshot_id: uuid.UUID | None = None) -> dict:
+    store = get_store()
+    if not isinstance(store, PostgresStore):
+        raise ApiError(503, "snapshot_unavailable", "空间快照服务未启动")
     try:
-        if space_id not in get_store().list_spaces():
-            raise ApiError(404, "space_not_found", "空间不存在")
-    except ApiError:
-        raise
-    except (OSError, psycopg.Error, RuntimeError) as exc:
-        raise ApiError(503, "storage_unavailable", "空间服务暂不可用") from exc
-    return {"space_id": space_id}
+        with store.connect() as db:
+            data = read_snapshot(db, space_id, snapshot_id)
+    except ValueError as exc:
+        raise ApiError(503, "snapshot_corrupt", "空间快照校验失败") from exc
+    if data is None:
+        raise ApiError(404, "snapshot_not_found", "空间或已发布快照不存在")
+    return data
+
+
+@app.get("/api/v1/spaces/{space_id}")
+def space(space_id: str, session: SessionUser = Depends(current_session)) -> dict[str, Any]:
+    data = _snapshot(space_id)
+    return {key: data[key] for key in (
+        "space_id", "snapshot_id", "snapshot_version", "package_sha256", "published_at", "timezone",
+    )}
+
+
+@app.get("/api/v1/spaces/{space_id}/snapshots/{snapshot_id}")
+def snapshot(space_id: str, snapshot_id: uuid.UUID, session: SessionUser = Depends(current_session)) -> dict:
+    return _snapshot(space_id, snapshot_id)
+
+
+@app.get("/api/v1/places")
+def places(space_id: str, snapshot_id: uuid.UUID, q: str = "",
+           session: SessionUser = Depends(current_session)) -> dict:
+    data = _snapshot(space_id, snapshot_id)
+    query = q.strip().casefold()
+    matches = [
+        place for place in data["locations"]
+        if any(query in text.casefold() for text in (place["name"], *place["aliases"]))
+    ]
+    return {
+        "space_id": space_id, "snapshot_id": snapshot_id, "items": matches,
+        "access": data["access"], "source": data["source"],
+    }
 
 
 @app.get("/api/v1/health")
@@ -526,10 +556,10 @@ def health() -> dict[str, str]:
             return {"status": "ok"}
         with get_store().connect() as db:
             ready = db.execute(
-                "SELECT 1 FROM spaces WHERE space_id = 'campus' "
+                "SELECT 1 FROM spaces WHERE space_id = 'campus' AND default_snapshot_id IS NOT NULL "
                 "AND EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
-            ).fetchone()
-    except (OSError, psycopg.Error, RuntimeError):
+            ).fetchone() and read_snapshot(db, "campus")
+    except (ValueError, OSError, psycopg.Error, RuntimeError):
         ready = None
     if not ready:
         raise ApiError(503, "not_ready", "服务尚未就绪")

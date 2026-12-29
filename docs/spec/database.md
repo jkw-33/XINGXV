@@ -32,7 +32,7 @@ PostgreSQL 是持久化事实来源。pgvector 仅作候选召回。表名为逻
 
 首版迁移位于 [`backend/migrations/001_initial.sql`](../../backend/migrations/001_initial.sql)。它在一个事务中启用 `pgcrypto` 与 `vector`，创建 `schema_migrations` 和 M1/M4 所需表，并用 `ON CONFLICT DO NOTHING` 写入 `campus` 与默认向量配置。所有建表、索引和扩展语句可重复执行，`schema_migrations` 记录版本但不依赖它来跳过建表，因此空库、恢复中的库和重放同一文件都得到相同结构。
 
-Compose 在数据库就绪后用单次 migrate 服务运行[引导脚本](../../backend/init.sql)。脚本用会话锁串行执行迁移，按需创建 API 角色，从只读凭据卷读取随机密码并直接引用版本化 SQL。原始空间表只有 space_id 时补齐缺列，保留历史记录。迁移报错时停止，API 等待成功后才启动。运行角色只能读取校园与迁移版本，账户和会话表仅允许查询、插入和更新。后续业务表按需单独授权。
+Compose 在数据库就绪后用单次 migrate 服务运行[引导脚本](../../backend/init.sql)。脚本用会话锁串行执行迁移，按需创建 API 角色，从只读凭据卷读取随机密码并直接引用版本化 SQL。原始空间表只有 space_id 时补齐缺列，保留历史记录。迁移报错时停止，API 等待成功后才启动。[快照迁移](../../backend/migrations/002_snapshots.sql) 用同空间复合外键绑定默认指针。独立的校园发布角色仅能插入、读取快照及切换默认版本。API 角色只能读取校园与迁移版本，账户和会话表仅允许查询、插入和更新。后续业务表按需单独授权。
 
 手工迁移和重复迁移示例：
 

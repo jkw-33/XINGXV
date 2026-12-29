@@ -21,6 +21,13 @@
 | M6 | GET /memories、/memory-candidates，POST /memory-candidates | 查询有效偏好、查看或提出候选 |
 | M6 | POST /memory-candidates/{id}/confirm、/memory-candidates/{id}/reject、/memories/{id}/disable，DELETE /memories/{id} | 个人记忆操作独立确认，绑定目标版本与动作。拒绝候选不产生有效记忆 |
 
+## 校园只读接口
+
+以下路径使用统一前缀，均须登录。通过 `GET /spaces` 枚举空间，`GET /spaces/campus` 取得默认 snapshot_id、snapshot_version、时区、发布时间与包摘要。后续请求显式携带该版本，避免默认指针变化影响同次读取。
+
+- `GET /spaces/{space_id}/snapshots/{snapshot_id}` 返回指定已发布包。跨空间或不存在的版本返回 404，摘要校验失败返回 503。
+- `GET /places?space_id=campus&snapshot_id={uuid}&q=食堂` 在名称和别名中过滤，返回三个候选及快照、开放规则和来源。省略 q 时返回全部地点。该接口不替用户选定地点。
+
 ## 请求示例
 
 对同一草稿的确认只执行一次。下例为已登录用户点击确认后的业务字段，摘要由后端在展示草稿时提供。
@@ -29,7 +36,7 @@
 {
   "operation_id": "8ed1b1be-02bb-412d-aafa-f665b7090e66",
   "expected_version": 3,
-  "snapshot_id": "campus-v1",
+  "snapshot_id": "35263238-bd89-4a21-8305-cd90f505fe74",
   "input_digest": "example-digest-v3",
   "confirmed": true
 }

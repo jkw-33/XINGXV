@@ -5,13 +5,14 @@ services:
     volumes:
       - db_admin:/admin
       - db_client:/client
+      - db_publisher:/publisher
     command:
       - python
       - -c
       - |
         import secrets
         from pathlib import Path
-        for directory in ("/admin", "/client"):
+        for directory in ("/admin", "/client", "/publisher"):
             path = Path(directory) / "password"
             if not path.exists():
                 temp = path.with_suffix(".tmp")
@@ -44,19 +45,30 @@ services:
     volumes:
       - db_admin:/admin:ro
       - db_client:/client:ro
+      - db_publisher:/publisher:ro
       - ./backend/init.sql:/sql/init.sql:ro
       - ./backend/migrations:/sql/migrations:ro
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
         export PGPASSWORD="$$(cat /admin/password)"
-        test -s /client/password
+        test -s /client/password && test -s /publisher/password || exit 1
         exec psql -X -w -h db -U postgres -d xingxv -v ON_ERROR_STOP=1 -f /sql/init.sql
+
+  campus:
+    build: ./backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      - db_publisher:/publisher:ro
+      - ./spaces/campus:/campus:ro
+    command: ["python", "-m", "app.campus", "--seed"]
 
   api:
     build: ./backend
     depends_on:
-      migrate:
+      campus:
         condition: service_completed_successfully
     environment:
       SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
@@ -91,3 +103,4 @@ volumes:
   db_data:
   db_admin:
   db_client:
+  db_publisher:
