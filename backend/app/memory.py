@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
@@ -17,6 +18,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.manual import ApiError
+from model_gateway import ModelGatewayError, ModelNotConfigured, SiliconFlowGateway
 
 
 class MemoryInput(BaseModel):
@@ -32,6 +34,12 @@ class MemoryInput(BaseModel):
 
 
 class CandidateDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: UUID
+
+
+class EmbeddingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     operation_id: UUID
@@ -82,6 +90,102 @@ def list_memories(db, user_id: str, status: str = "active") -> dict[str, Any]:
         "applicable_from,applicable_to,created_at,updated_at FROM memories "
         "WHERE user_id=%s" + where + " ORDER BY updated_at DESC, memory_id", params).fetchall()
     return {"items": [_memory(row) for row in rows], "vector_search": "not_configured"}
+
+
+def _memory_text(row) -> str:
+    return _json({"entity_key": row[2], "memory_type": row[3], "scope": row[4], "value": row[5]})
+
+
+def _vector_literal(vector: list[float]) -> str:
+    if len(vector) != 4096 or any(not math.isfinite(value) for value in vector):
+        raise ModelGatewayError("embedding dimensions are invalid")
+    return "[" + ",".join(format(float(value), ".12g") for value in vector) + "]"
+
+
+def _memory_row(db, user_id: str, memory_id: UUID):
+    return db.execute(
+        "SELECT memory_id,space_id,entity_key,memory_type,scope,value,content_version,status,"
+        "applicable_from,applicable_to,created_at,updated_at FROM memories "
+        "WHERE user_id=%s AND memory_id=%s", (user_id, memory_id)).fetchone()
+
+
+def _embedding_digest(memory_id: UUID, content_version: int) -> str:
+    return hashlib.sha256(_json(["memory.embed", str(memory_id), content_version]).encode()).hexdigest()
+
+
+def claim_embedding(db, user_id: str, memory_id: UUID, payload: EmbeddingRequest,
+                    content_version: int):
+    digest = _embedding_digest(memory_id, content_version)
+    replay = _claim(db, user_id, payload.operation_id, "memory.embed", memory_id, digest)
+    if replay is not None:
+        return replay
+    return None
+
+
+def finish_embedding(db, user_id: str, memory_id: UUID, operation_id: UUID,
+                     content_version: int, vector: list[float], settings) -> dict[str, Any]:
+    literal = _vector_literal(vector)
+    current = _memory_row(db, user_id, memory_id)
+    if not current or current[6] != content_version or current[7] != "active":
+        raise ApiError(409, "memory_changed", "记忆已变化，请重新生成向量")
+    db.execute(
+        "INSERT INTO memory_embeddings(memory_id,user_id,content_version,provider,model,model_version,"
+        "dimensions,embedding,generation_config) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::vector,%s) "
+        "ON CONFLICT (memory_id,content_version,provider,model,model_version,dimensions) DO UPDATE "
+        "SET embedding=EXCLUDED.embedding,generation_config=EXCLUDED.generation_config",
+        (memory_id, user_id, content_version, "siliconflow", settings.embedding_model, "",
+         settings.embedding_dimensions, literal, Jsonb({"source": "explicit"})),
+    )
+    result = {"memory_id": str(memory_id), "content_version": content_version,
+              "provider": "siliconflow", "model": settings.embedding_model,
+              "dimensions": settings.embedding_dimensions, "status": "embedded"}
+    return _finish(db, user_id, operation_id, result)
+
+
+def fail_embedding(db, user_id: str, operation_id: UUID, code: str) -> None:
+    db.execute("UPDATE operations SET status='failed',result=%s,completed_at=clock_timestamp() "
+               "WHERE user_id=%s AND operation_id=%s AND status='running'",
+               (Jsonb({"code": code, "retryable": True}), user_id, operation_id))
+
+
+def search_memories(db, user_id: str, query: str, *, status: str = "active",
+                    space_id: str | None = None, entity_key: str | None = None,
+                    vector: list[float] | None = None, limit: int = 20) -> dict[str, Any]:
+    if status not in {"active", "inactive", "deleted", "all"}:
+        raise ApiError(422, "invalid_memory_status", "记忆状态无效")
+    limit = max(1, min(limit, 50))
+    conditions = ["m.user_id=%s"]
+    params: list[Any] = [user_id]
+    if status != "all":
+        conditions.append("m.status=%s")
+        params.append(status)
+    if space_id is not None:
+        conditions.append("m.space_id=%s")
+        params.append(space_id)
+    if entity_key is not None:
+        conditions.append("m.entity_key=%s")
+        params.append(entity_key)
+    if query.strip():
+        conditions.append("lower(m.entity_key || ' ' || m.memory_type || ' ' || m.scope::text || ' ' || m.value::text) LIKE %s")
+        params.append("%" + query.strip().casefold() + "%")
+    if vector is None:
+        rows = db.execute(
+            "SELECT m.memory_id,m.space_id,m.entity_key,m.memory_type,m.scope,m.value,m.content_version,"
+            "m.status,m.applicable_from,m.applicable_to,m.created_at,m.updated_at,NULL::double precision "
+            "FROM memories m WHERE " + " AND ".join(conditions) +
+            " ORDER BY m.updated_at DESC,m.memory_id LIMIT %s", (*params, limit)).fetchall()
+        return {"items": [{**_memory(row[:12]), "similarity": None} for row in rows], "vector_search": "disabled"}
+    literal = _vector_literal(vector)
+    rows = db.execute(
+        "SELECT m.memory_id,m.space_id,m.entity_key,m.memory_type,m.scope,m.value,m.content_version,"
+        "m.status,m.applicable_from,m.applicable_to,m.created_at,m.updated_at,"
+        "COALESCE(1-(e.embedding <=> %s::vector),0)::double precision AS similarity "
+        "FROM memories m LEFT JOIN LATERAL (SELECT embedding FROM memory_embeddings "
+        "WHERE user_id=m.user_id AND memory_id=m.memory_id AND content_version=m.content_version "
+        "ORDER BY created_at DESC LIMIT 1) e ON true WHERE " + " AND ".join(conditions) +
+        " ORDER BY similarity DESC,m.updated_at DESC,m.memory_id LIMIT %s",
+        (literal, *params, limit)).fetchall()
+    return {"items": [{**_memory(row[:12]), "similarity": row[12]} for row in rows], "vector_search": "available"}
 
 
 def list_candidates(db, user_id: str, status: str = "pending") -> dict[str, Any]:

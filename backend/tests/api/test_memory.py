@@ -91,3 +91,42 @@ def test_memory_resources_are_account_scoped(client):
     assert other.status_code == 201
     assert client.get("/api/v1/memory-candidates").json()["items"] == []
     assert client.post(f"/api/v1/memory-candidates/{row['candidate_id']}/reject", json={"operation_id": str(uuid4())}).status_code == 404
+
+
+class FakeEmbeddingGateway:
+    class Settings:
+        embedding_model = "Qwen/test"
+        embedding_dimensions = 4096
+
+    configured = True
+    settings = Settings()
+
+    def embed(self, texts):
+        assert texts
+        return [[0.001] * 4096 for _ in texts]
+
+
+def test_embedding_and_semantic_search_are_account_scoped(client, monkeypatch):
+    _, row = candidate(client)
+    accepted = client.post(f"/api/v1/memory-candidates/{row['candidate_id']}/confirm",
+                           json={"operation_id": str(uuid4())}).json()["memory"]
+    monkeypatch.setattr(main, "SiliconFlowGateway", FakeEmbeddingGateway)
+    embedded = client.post(f"/api/v1/memories/{accepted['memory_id']}/embed",
+                           json={"operation_id": str(uuid4())})
+    assert embedded.status_code == 200, embedded.text
+    assert embedded.json()["status"] == "embedded"
+    result = client.get("/api/v1/memories/search?semantic=true&query=cafeteria")
+    assert result.status_code == 200 and result.json()["vector_search"] == "available"
+    assert result.json()["items"][0]["memory_id"] == accepted["memory_id"]
+    client.cookies.clear()
+    other = client.post("/api/v1/auth/register", json={"login_name": "m6_" + uuid4().hex,
+                                                        "password": uuid4().hex})
+    assert other.status_code == 201
+    assert client.get("/api/v1/memories/search?semantic=true&query=cafeteria").json()["items"] == []
+
+
+def test_semantic_search_degrades_without_key(client, monkeypatch):
+    monkeypatch.setattr(main, "SiliconFlowGateway", lambda: type("Gateway", (), {"configured": False})())
+    response = client.get("/api/v1/memories/search?semantic=true&query=lunch")
+    assert response.status_code == 200
+    assert response.json()["vector_search"] == "not_configured"
