@@ -41,4 +41,4 @@ python -m pytest backend/tests/api -q
 python -m compileall backend/main.py backend/app backend/tests/api
 ```
 
-单测使用内存存储与模拟数据库连接。Docker 联调还需验证 Nginx 转发的来源、真实 PostgreSQL 并发锁与事务回滚，以及重启后的会话状态。
+单测使用内存存储与模拟数据库连接。独立 Docker 环境可用 [账户联调脚本](../backend/tests/compose/check_accounts.py) 验证同源校验、双账户隔离和并发改密。

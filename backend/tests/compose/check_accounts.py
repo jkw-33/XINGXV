@@ -2,6 +2,7 @@
 
 import secrets
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 import httpx
@@ -37,10 +38,19 @@ def check(port: int) -> None:
         assert alice.get("spaces").json() == bob.get("spaces").json()
         assert alice.get("spaces/campus").status_code == 200
         assert alice.get("model/config").json()["configured"] is False
-        new_password = secrets.token_urlsafe(16)
-        assert alice.post("me/password", json={
-            "old_password": data["password"], "new_password": new_password,
-        }).status_code == 204
+        # Two active sessions submit different replacements for the same old password.
+        passwords = [secrets.token_urlsafe(16), secrets.token_urlsafe(16)]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            changes = [
+                pool.submit(client.post, "me/password", json={
+                    "old_password": data["password"], "new_password": replacement,
+                })
+                for client, replacement in zip((alice, other), passwords)
+            ]
+        statuses = [job.result().status_code for job in changes]
+        assert sorted(statuses) == [204, 401], statuses
+        new_password = passwords[statuses.index(204)]
+        assert alice.get("me").status_code == 401
         assert other.get("me").status_code == 401
         assert alice.post("auth/login", json=data).status_code == 401
         assert alice.post("auth/login", json=dict(data, password=new_password)).status_code == 200

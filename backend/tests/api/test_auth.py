@@ -338,4 +338,3 @@ def test_credential_snapshot_rejected_after_rename_and_logout(client):
         store.change_password(session, "unexpected-hash")
     assert exc.value.status_code == 401
     assert store.find_user("renamed").password_hash == session.user.password_hash
-
