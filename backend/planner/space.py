@@ -6,10 +6,23 @@ edge/source/snapshot provenance needed by callers.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import hypot
 from typing import Iterable, Mapping, Sequence
+
+
+# At 100 m/min a millimetre takes exactly 3/5000 s. Keep that denominator
+# for the entire path, including any edges timed in whole seconds.
+TICKS_PER_SECOND = 5000
+
+
+def estimated_ticks(length_mm: int) -> int:
+    return length_mm * 3
+
+
+def rounded_seconds(ticks: int) -> int:
+    return (ticks + TICKS_PER_SECOND - 1) // TICKS_PER_SECOND
 
 
 @dataclass(frozen=True, order=True)
@@ -38,6 +51,12 @@ class Edge:
     snapshot_id: str
     status: str = "open"  # open, closed, unknown
 
+    @property
+    def travel_ticks(self) -> int:
+        if self.time_source == "calibrated_fixture":
+            return estimated_ticks(self.length_mm)
+        return self.travel_time_seconds * TICKS_PER_SECOND
+
     def __post_init__(self) -> None:
         if not self.edge_id or not self.from_node or not self.to_node:
             raise ValueError("edge identifiers and endpoints are required")
@@ -58,6 +77,8 @@ class Location:
     arrival_node: str
     status: str = "open"  # open, closed, unknown
     aliases: tuple[str, ...] = ()
+    category: str = ""
+    label: Coordinate | None = None
 
     def __post_init__(self) -> None:
         if self.status not in {"open", "closed", "unknown"}:
@@ -125,7 +146,7 @@ class GraphSnapshot:
 def dijkstra(graph: GraphSnapshot, start: str, goal: str) -> RouteResult:
     """Return the stable shortest route between node or location identifiers.
 
-    Cost is integer travel time, with distance as a secondary metric. Equal
+    Cost is exact travel time, with distance as a secondary metric. Equal
     costs are resolved by edge ID sequence and then node ID sequence.
     Closed and unknown edges are excluded. Unknown edges are reported as a data
     gap only when no known route exists and an unknown connection could matter.
@@ -147,7 +168,7 @@ def dijkstra(graph: GraphSnapshot, start: str, goal: str) -> RouteResult:
             continue
         best[node] = signature
         if node == goal_node:
-            return RouteResult(True, node_seq, edge_seq, distance, duration, graph.snapshot_id)
+            return RouteResult(True, node_seq, edge_seq, distance, rounded_seconds(duration), graph.snapshot_id)
         for edge in graph.outgoing(node):
             if edge.status == "closed":
                 continue
@@ -155,7 +176,7 @@ def dijkstra(graph: GraphSnapshot, start: str, goal: str) -> RouteResult:
                 unknown_outcome = True
                 continue
             next_sig = (
-                duration + edge.travel_time_seconds,
+                duration + edge.travel_ticks,
                 distance + edge.length_mm,
                 edge_seq + (edge.edge_id,),
                 node_seq + (edge.to_node,),
