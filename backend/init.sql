@@ -35,4 +35,5 @@ GRANT SELECT, UPDATE (default_snapshot_id, updated_at) ON spaces TO xingxv_publi
 GRANT SELECT, INSERT ON space_snapshots TO xingxv_publisher;
 GRANT SELECT, INSERT, UPDATE ON users, sessions TO xingxv_api;
 COMMIT;
+\ir migrations/003_m4_versions.sql
 SELECT pg_advisory_unlock(76041410);

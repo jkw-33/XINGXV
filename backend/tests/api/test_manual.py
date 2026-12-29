@@ -121,14 +121,14 @@ def test_concurrent_confirmation_and_late_result(client, monkeypatch, cancel):
     draft = create(client)
     first, other = confirmation(draft), confirmation(draft)
     entered, release = Event(), Event()
-    calculate = workflow.calculate
+    calculate = workflow.run_plan
 
-    def pause(*args):
+    def pause(*args, **kwargs):
         entered.set()
         assert release.wait(10)
-        return calculate(*args)
+        return calculate(*args, **kwargs)
 
-    monkeypatch.setattr(workflow, "calculate", pause)
+    monkeypatch.setattr(workflow, "run_plan", pause)
     with ThreadPoolExecutor(1) as pool:
         future = pool.submit(confirm, client, draft, first)
         try:
@@ -158,11 +158,11 @@ def test_failed_operation_is_terminal_new_id_retries(client, monkeypatch):
     draft = create(client)
     body = confirmation(draft)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError("private detail")
 
     with monkeypatch.context() as patch:
-        patch.setattr(workflow, "calculate", fail)
+        patch.setattr(workflow, "run_plan", fail)
         failed = confirm(client, draft, body).json()
     assert failed["status"] == "failed" and "private detail" not in str(failed)
     assert count(draft) == 0 and confirm(client, draft, body).json() == failed
@@ -207,9 +207,9 @@ def test_expired_confirmation_and_proven_conflict(client):
 def test_running_confirmation_rechecks_source(client, monkeypatch, change):
     draft = create(client)
     body = confirmation(draft)
-    calculate = workflow.calculate
+    calculate = workflow.run_plan
 
-    def during_calculation(data, frozen):
+    def during_calculation(data, frozen, **kwargs):
         if change == "edit":
             assert client.patch("/api/v1/drafts/" + draft["draft_id"],
                                 json=write(expected_version=1, title="edited")).status_code == 200
@@ -224,11 +224,11 @@ def test_running_confirmation_rechecks_source(client, monkeypatch, change):
                 edge["snapshot_id"] = raw["snapshot_id"]
             with psycopg.connect(URL) as db:
                 campus.publish(db, raw, campus.digest(raw))
-        return calculate(data, frozen)
+        return calculate(data, frozen, **kwargs)
 
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(workflow, "calculate", during_calculation)
+            patch.setattr(workflow, "run_plan", during_calculation)
             result = confirm(client, draft, body).json()
         if change == "snapshot":
             pid = result["result"]["plan_id"]
@@ -251,7 +251,7 @@ def test_running_confirmation_rechecks_source(client, monkeypatch, change):
 def test_non_results_do_not_publish(client, monkeypatch, outcome, status):
     draft = create(client)
     body = confirmation(draft)
-    monkeypatch.setattr(workflow, "calculate", lambda *_: {"status": outcome})
+    monkeypatch.setattr(workflow, "run_plan", lambda *_, **kw: {"status": outcome})
     result = confirm(client, draft, body).json()
     assert result["status"] == status and count(draft) == 0
     assert confirm(client, draft, body).json() == result
@@ -275,3 +275,21 @@ def test_write_failure_rolls_back_whole_plan(client, monkeypatch):
     assert confirm(client, draft, request).json() == failed
     assert confirm(client, draft).json()["result"]["plan_version"] == 1
     assert count(draft) == 1
+
+def test_workspace_latest_owned_template_and_account_guard(client):
+    empty = {"draft": None, "plan": None, "feedback": None}
+    assert client.get("/api/v1/workspace").json() == empty
+    user = client.get("/api/v1/me").json()["user"]["user_id"]
+    draft = create(client, {**CONTENT, "template": "campus-day"})
+    assert client.get("/api/v1/workspace").json()["draft"] == draft
+    result = confirm(client, draft).json()["result"]
+    create(client)
+    stored = client.get("/api/v1/workspace").json()
+    assert stored["plan"]["plan_id"] == result["plan_id"]
+    assert stored["draft"]["status"] == "confirmed"
+    client.cookies.clear()
+    register(client)
+    assert client.get("/api/v1/workspace").json() == empty
+    stale = client.post("/api/v1/drafts", headers={"X-XINGXV-Account": user},
+                        json=write(content=CONTENT))
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "account_changed"

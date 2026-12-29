@@ -572,11 +572,21 @@ def model_config(session: SessionUser = Depends(current_session)) -> dict[str, o
         raise ApiError(500, "invalid_model_config", "模型配置无效") from exc
 
 
-def workflow(session: SessionUser = Depends(current_session)) -> Workflow:
+
+def workflow(request: Request, session: SessionUser = Depends(current_session)) -> Workflow:
+    # A stale tab must never submit its draft under a newly logged-in account.
+    expected = request.headers.get("X-XINGXV-Account")
+    if expected is not None and expected != str(session.user.user_id):
+        raise ApiError(409, "account_changed", "账户已切换，请刷新页面")
     store = get_store()
     if not isinstance(store, PostgresStore):
         raise ApiError(503, "storage_unavailable", "草稿服务暂不可用")
     return Workflow(store, session)
+
+
+@app.get("/api/v1/workspace")
+def read_workspace(flow: Workflow = Depends(workflow)):
+    return flow.workspace()
 
 
 @app.post("/api/v1/drafts", status_code=201)

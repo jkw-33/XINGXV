@@ -7,7 +7,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from app.campus import digest
-from app.manual import ApiError, advance, calculate, check_places, draft_input, snapshot
+from app.manual import ApiError, advance, check_places, draft_input, snapshot
+from app.plan_runner import run_plan
 
 
 def require(row):
@@ -115,6 +116,32 @@ class Workflow:
         self.store = store
         self.session = session
         self.uid = session.user.user_id
+
+    def workspace(self):
+        """Restore the latest desktop draft, including a partially completed replan."""
+        with self.store.connect() as db:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            row = db.execute(
+                """SELECT d.draft_id, p.plan_id
+                   FROM drafts d JOIN LATERAL (
+                       SELECT content FROM draft_versions v
+                       WHERE v.user_id=d.user_id AND v.draft_id=d.draft_id
+                       ORDER BY version_number DESC LIMIT 1
+                   ) v ON true
+                   LEFT JOIN plans p USING (user_id,draft_id)
+                   WHERE d.user_id=%s AND d.space_id='campus' AND d.status <> 'archived'
+                     AND v.content->'content'->>'template'='campus-day'
+                   ORDER BY d.updated_at DESC, d.draft_id LIMIT 1""", (self.uid,)).fetchone()
+            if not row:
+                return {"draft": None, "plan": None, "feedback": None}
+            did, pid = row
+            plan = feedback = None
+            if pid:
+                plan = versions(db, self.uid, pid)
+                last = last_feedback(db, self.uid, plan_head(db, self.uid, pid)[2])
+                if last:
+                    feedback = {**last[1], "progress_id": last[0]}
+            return {"draft": latest(db, self.uid, did), "plan": plan, "feedback": feedback}
 
     @contextmanager
     def write(self):
@@ -242,8 +269,14 @@ class Workflow:
 
         # Keep planner failures out of the commit transaction. An unavailable
         # database leaves a bounded claim, never a partially committed plan.
+        def stopped():
+            with self.store.connect() as db:
+                return not db.execute(
+                    """SELECT 1 FROM operations WHERE user_id=%s AND operation_id=%s
+                       AND target_id=%s AND status='running'""", (uid, oid, vid)).fetchone()
+
         try:
-            document = calculate(data, draft)
+            document = run_plan(data, draft, cancel_check=stopped)
         except Exception as exc:
             logging.getLogger(__name__).error("planner exception=%s", type(exc).__name__)
             document = {"status": "planner_failed"}

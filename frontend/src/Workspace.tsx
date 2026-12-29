@@ -1,0 +1,405 @@
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import CampusMap from "./CampusMap";
+import { buildRoute, clock, duration, initial, meals, meters, sample, Timeline,
+  type Draft, type Place, type Route } from "./Route";
+import { confirmSaved, fields, loadCampus, replan, save, type Campus, type Saved } from "./campus";
+import "./styles.css";
+
+type Props = { loginName: string; onLogout: () => void; campus: Campus };
+type Panel = "个人记忆" | "历史版本" | "角色分镜" | "查找地点" | "节点详情" | "编辑草稿" | "中途重排" | "估算依据";
+
+type Memory = { text: string; linked: boolean };
+const paths = {
+  map: "M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16M15 5v16",
+  memory: "M12 21C-9 7 7-2 12 6C17-2 33 7 12 21Z",
+  history: "M3 11a9 9 0 1 1 1 6M3 5v6h6M12 7v5l4 2",
+  film: "M3 5h18v15H3zM3 10h18M5 5l3 5M12 5l3 5",
+  edit: "M4 20h4L21 7l-4-4L4 16v4zM14 6l4 4",
+  search: "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14zm5 12 6 6",
+  play: "M6 4l13 8-13 8z", pause: "M7 5v14M17 5v14",
+  swap: "M3 11a9 9 0 0 1 16-5l2 3M21 3v6h-6M21 13a9 9 0 0 1-16 5l-2-3M3 21v-6h6",
+};
+function Icon({name}: {name:keyof typeof paths}) {
+  return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth="1.7" strokeLinejoin="round" strokeLinecap="round" aria-hidden="true"><path d={paths[name]}/></svg>;
+}
+
+function description(d: Draft) {
+  return [d.day,d.midway ? "主教学楼续程" : "北门出发",d.start,d.lunch,d.minutes+" 分钟",d.parcel?"取件":"不取件",d.note || "无备注"];
+}
+function Changes({before, after}: {before: Draft; after: Draft}) {
+  const old = description(before);
+  const changes = description(after).map((s,i) => s === old[i] ? null :
+    <p key={i}><del>{old[i]}</del> → <strong>{s}</strong></p>).filter(Boolean);
+  return <div className="wx-changes">{changes.length ? changes : "各项安排一致"}</div>;
+}
+
+function Details({route, place, seek}: {route:Route; place:Place; seek:(time:number)=>void}) {
+  const i = route.stops.findIndex(s => s.place === place);
+  const stop = route.stops[i], next = route.stops[i+1];
+  return <>
+    <h3>{place.name}</h3>
+    <p>{place.aliases.join(" / ") || "暂无别名"}</p>
+    <p>单一到达点　({place.x}, {place.y})</p>
+    {!stop ? <p className="wx-callout">未列入本页行程，没有预计到达时间。</p> : <>
+      <div className="wx-callout">{clock(stop.arrive,true)} 到达　{stop.task}
+        {i > 0 && <p>{clock(stop.begin,true)} – {clock(stop.leave,true)}</p>}</div>
+      <h4>前一段</h4>
+      {stop.leg ? <p>{route.stops[i-1].place.name} → {place.name}<br/>{meters(stop.leg.mm)} · {stop.leg.seconds} 秒</p> : <p>行程起点</p>}
+      <h4>后一段</h4>
+      {next?.leg ? <p>{place.name} → {next.place.name}<br/>{meters(next.leg.mm)} · {next.leg.seconds} 秒</p> : <p>行程终点</p>}
+      <button className="wx-primary" onClick={() => seek(stop.cue)}>跳到本站</button>
+    </>}
+  </>;
+}
+
+function Editor({campus,current,midway,memory,note,apply,cancel}: {
+  campus:Campus; current:Draft; midway:boolean; memory:Memory; note:string;
+  apply:(next:Campus)=>void; cancel:()=>void;
+}) {
+  const {places,index,account} = campus;
+  const [saved,setSaved] = useState(index.draft);
+  const [pending,setPending] = useState(false);
+  const [error,setError] = useState("");
+  const [review,setReview] = useState<Saved>();
+  const [locked,lock] = useState(current.midway || !!index.feedback);
+  const [confirmed,confirm] = useState(false);
+  const [draft,set] = useState<Draft>(() => ({...current,
+    midway, start:index.feedback && !current.midway ? clock(index.feedback.current_time) :
+      midway===current.midway?current.start:midway?"11:30":initial.start,
+    note:note.trim() || current.note,
+  }));
+  const update = (change: Partial<Draft>) => {set({...draft,...change});setReview(undefined);setError("");};
+  async function submit() {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      if (review) {
+        await confirmSaved(account,review);
+        apply(await loadCampus(account));
+        return;
+      }
+      let base=saved;
+      if (midway && base?.content.start!=="main-teaching-building") {
+        base=await replan(campus,draft.start);
+        setSaved(base);
+        lock(true);
+      }
+      const document=await save(campus,draft,base);
+      setSaved(document);
+      set(fields(document,places));
+      setReview(document);
+    } catch(e) {
+      setError(e instanceof Error?e.message:"操作未完成，请重试");
+    } finally {setPending(false);}
+  }
+  return <>
+    {midway ? <p className="wx-callout">{locked?"已记录下课进度，从主教学楼继续。":"保存时会记录下课时间和位置。已完成的课程将锁定。"}</p> :
+      <p>北门出发 · 主教学楼上课 10:00 – 11:30</p>}
+    <label>行程日期<input type="date" disabled={pending||midway} value={draft.day} onChange={e=>update({day:e.target.value})}/></label>
+    <label>{midway?"当前时间":"出发时间"}<input disabled={pending||locked} type="time" value={draft.start} onChange={e=>update({start:e.target.value})}/></label>
+    <fieldset disabled={pending} style={{border:0,padding:0,margin:0}}>
+    <div className="wx-pair">
+      <label>午饭地点<select value={draft.lunch} onChange={e=>update({lunch:e.target.value})}>
+        {meals.map(n=><option key={n}>{n}</option>)}</select></label>
+      <label>停留时长<select value={draft.minutes} onChange={e=>update({minutes:Number(e.target.value)})}>
+        {[20,30,45,60].map(n=><option key={n} value={n}>{n} 分钟</option>)}</select></label>
+    </div>
+    <label className="wx-check"><input type="checkbox" checked={draft.parcel} onChange={e=>update({parcel:e.target.checked})}/>快递站取件 · 可选 10 分钟</label>
+    {midway && !locked && <label className="wx-check"><input type="checkbox" checked={confirmed}
+      onChange={e=>confirm(e.target.checked)}/>确认已完成上课并位于主教学楼</label>}
+    <label>行程备注<textarea rows={2} maxLength={200} value={draft.note} onChange={e=>update({note:e.target.value})}/></label>
+    </fieldset>
+    {memory.linked && <p>本页偏好 · {memory.text}（不参与规划）</p>}
+    <h4>变更预览</h4>
+    <Changes before={current} after={draft}/>
+    <p>午饭必做，11:30 后开始，13:00 前结束。{draft.parcel && "取件收益 1，可在时间不足时舍弃。"}</p>
+    {review && <p className="wx-callout" role="status">已保存草稿 V{review.version} · {draft.day}　{draft.start} 出发。请核对以上安排后确认规划。</p>}
+    {error && <p role="alert">{error}</p>}
+    <div className="wx-pair wx-footer"><button disabled={pending} onClick={cancel}>返回地图</button>
+      <button className="wx-primary" disabled={pending||!draft.day||!draft.start||(midway && !locked && !confirmed)}
+        onClick={submit}>{pending?"处理中…":review?"确认并规划":midway&&!locked?"记录并重排":"保存草稿"}</button>
+    </div>
+  </>;
+}
+
+export default function Workspace(props: Props) {
+  // Reset all ephemeral state on account or campus changes.
+  return <Desk key={JSON.stringify([props.loginName,props.campus.places])} {...props}/>;
+}
+
+function Desk({loginName,onLogout,campus:original}:Props) {
+  const [campus,setCampus] = useState(original);
+  const {places,versions,index} = campus;
+  const [compare,setCompare] = useState(0);
+  const [viewed,view] = useState(0);
+  const latest = versions.at(-1);
+  const current = versions.find(v=>v.id===viewed) ?? latest ?? {id:0,draft:initial,route:null};
+  const previous = versions.find(v=>v.id===compare) ?? versions.at(-2) ?? current;
+  const editable = index.draft ? fields(index.draft,places) : initial;
+  const unsat = !!current.id && !current.route;
+  const route = useMemo(()=>{
+    if (current.route) return current.route;
+    if (!unsat) return buildRoute(places,initial);
+    const place = places.find(p=>p.place_id===(current.draft.midway?"main-teaching-building":"north-gate"))!;
+    return {mm:0,seconds:0,total:1,
+      stops:[{place,arrive:0,begin:0,leave:0,task:"起点",kind:"起点",cue:0}],
+      scenes:[{start:0,end:1,index:0,title:"时间冲突",from:0,to:0}]} as Route;
+  },[places,current.route,unsat,current.draft.midway]);
+  const [panel,setPanel] = useState<Panel | null>(null);
+  const [collapsed,collapse] = useState(false);
+  const [talk,setTalk] = useState(false);
+  const [note,setNote] = useState("");
+  const [memory,setMemory] = useState<Memory>({text:"午饭偏好室内座位",linked:false});
+  const [editing,editMemory] = useState(memory);
+  const [query,search] = useState("");
+  const [place,select] = useState<Place>();
+  const [time,setTime] = useState(0);
+  const [playing,play] = useState(false);
+  const [speed,setSpeed] = useState(1);
+  const [systemMotion,setSystem] = useState(()=>matchMedia("(prefers-reduced-motion: reduce)").matches);
+  const [preference,toggle] = useState(false);
+  const reduced = preference || systemMotion;
+  const searchInput = useRef<HTMLInputElement>(null);
+  const inspector = useRef<HTMLElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
+  const home = useRef<HTMLButtonElement>(null);
+  const total = typeof route === "string" ? 0 : route.total;
+  const results = places.filter(p=>[p.name,...p.aliases].some(s=>s.toLowerCase().includes(query.trim().toLowerCase())));
+
+  const seek = useCallback((value:number) => {play(false);setTime(value);},[]);
+  const open = useCallback((next:Panel | null) => {
+    play(false);
+    if (next && !inspector.current?.contains(document.activeElement)) opener.current = document.activeElement as HTMLElement;
+    setPanel(next);
+    if (next!=="节点详情") select(undefined);
+    if (next==="查找地点") search("");
+    if (!next) (opener.current?.isConnected ? opener.current : home.current)?.focus();
+  },[]);
+  const focusPlace = useCallback((p:Place) => {select(p);open("节点详情");},[open]);
+  function jump(cue:number) {open(null);seek(cue);}
+  function change(next:Campus) {
+    setCampus(next); view(0); setCompare(0);
+    setNote("");setTalk(false);collapse(false);
+    jump(0);
+  }
+  const togglePlay = useCallback(() => {
+    if (!total) return;
+    if (unsat) return;
+    if (time >= total) setTime(0);
+    play(p=>!p);
+  },[time,total,unsat]);
+
+  useLayoutEffect(()=>{
+    if (panel==="查找地点") searchInput.current?.focus();
+    else if (panel) inspector.current?.focus();
+    if (inspector.current) inspector.current.scrollTop=0;
+  },[panel,place]);
+  useEffect(()=>{
+    const media=matchMedia("(prefers-reduced-motion: reduce)");
+    const sync=()=>setSystem(media.matches);
+    const hide=()=>{if(document.hidden) play(false);};
+    media.addEventListener("change",sync);
+    document.addEventListener("visibilitychange",hide);
+    return ()=>{media.removeEventListener("change",sync);document.removeEventListener("visibilitychange",hide);};
+  },[]);
+  useEffect(()=>{
+    if (!playing) return;
+    let frame=0, last=performance.now();
+    if (reduced) {
+      // Fewer visual changes while preserving the same playback rate and clock.
+      const timer=window.setInterval(()=>setTime(t=>Math.min(total,t+speed*.75)),750);
+      return ()=>window.clearInterval(timer);
+    }
+    function step(now:number) {
+      const delta=Math.min(100,now-last)*speed/1000;
+      last=now;
+      setTime(t=>Math.min(total,t+delta));
+      frame=requestAnimationFrame(step);
+    }
+    frame=requestAnimationFrame(step);
+    return ()=>cancelAnimationFrame(frame);
+  },[playing,speed,total,reduced]);
+  useEffect(()=>{if(time>=total) play(false);},[time,total,unsat]);
+  useEffect(()=>{
+    function key(e:KeyboardEvent) {
+      if (e.key==="Escape" && panel) {open(null);return;}
+      if (e.altKey||e.ctrlKey||e.metaKey||e.target instanceof HTMLInputElement ||
+          e.target instanceof HTMLSelectElement||e.target instanceof HTMLTextAreaElement) return;
+      if (e.key==="/") {open("查找地点");searchInput.current?.focus();}
+      else if (e.key.toLowerCase()==="m") collapse(v=>!v);
+      else if (e.key===" " && !(e.target instanceof HTMLButtonElement) && total) togglePlay();
+      else return;
+      e.preventDefault();
+    }
+    window.addEventListener("keydown",key);
+    return ()=>window.removeEventListener("keydown",key);
+  },[panel,open,togglePlay,total]);
+
+  if (typeof route==="string") return <section className="wx-shell"><header className="wx-header">
+    <strong>XINGXV</strong><span>{loginName}</span><button onClick={onLogout}>退出</button></header>
+    <p role="status">{places.length?route:"暂无校园地点，等待空间数据。"}</p></section>;
+  const frame = sample(route,time);
+  const {scene,ended}=frame;
+  const elapsed = time/total*100;
+  const status = ended ? "预演结束" : playing ? scene.leg?"步行中":"停留中" : time===0?"待开始":"已暂停";
+  const stop = route.stops[scene.index];
+  const last = route.stops.at(-1)!;
+
+  const nav = (title:Panel,icon:keyof typeof paths) =>
+    <button aria-pressed={panel===title} onClick={()=>open(panel===title?null:title)}><Icon name={icon}/>{title}</button>;
+  return <section className="wx-shell" aria-label="校园路线工作区" data-reduced={reduced}>
+    <header className="wx-header">
+      <strong className="wx-logo"><svg width="36" height="38" viewBox="0 0 38 40" aria-hidden="true">
+        <path d="M18 38Q-4 19 6 8Q17 -4 30 7Q42 19 18 38" fill="#097560"/>
+        <path d="M18 7L21 15L30 18L21 21L18 29L15 21L7 18L15 15Z" fill="#f9ffcd"/>
+        <circle cx="32" cy="6" r="4.6" fill="#fc8348" stroke="white" strokeWidth="2"/></svg>XINGXV</strong>
+      <button ref={home} aria-pressed={!panel} onClick={()=>{open(null);collapse(false);setTalk(false);}}><Icon name="map"/>行程工作台</button>
+      {nav("历史版本","history")}{nav("个人记忆","memory")}
+      <span className="wx-example">{!current.id?"示例路线 · 未规划":current!==latest?"历史回看":"已确认 · V"+current.id}</span>
+      {nav("角色分镜","film")}
+      <button aria-pressed={reduced} disabled={systemMotion} onClick={()=>{play(false);toggle(!preference);}}>
+        {systemMotion?"系统已减少动态":"减少动态"}</button>
+      <strong className="wx-account" title={loginName}>{loginName}</strong><button onClick={onLogout}>退出</button>
+    </header>
+    <div className="wx-body" data-collapsed={collapsed}>
+      <aside className="wx-rail" aria-label="路线时间轴">
+        <div className="wx-rail-top">
+          {!collapsed && <span>ROUTE　/　M2-002</span>}
+          <button aria-expanded={!collapsed} title="切换路线栏 (M)" aria-label={collapsed?"展开路线栏":"收起路线栏"}
+            onClick={()=>collapse(!collapsed)}>{collapsed?"›":"‹"}</button>
+        </div>
+        {!collapsed && <>
+          <div className="wx-pair wx-switch">
+            <button aria-pressed={!talk} onClick={()=>setTalk(false)}>行程</button>
+            <button aria-pressed={talk} onClick={()=>setTalk(true)}>对话</button>
+          </div>
+          <div className="wx-list">
+            {talk ? <>
+              <h3>行程备注</h3><p>手动模式，不向模型发送消息。输入的备注会带入草稿，需手动调整行程。</p>
+              <label>本次安排<textarea rows={5} value={note} onChange={e=>setNote(e.target.value)} maxLength={200}/></label>
+              {current.draft.note && <p>当前备注 · {current.draft.note}</p>}
+            </> : <>
+              <div className="wx-row wx-date"><h1>{current.draft.day.slice(5).replace("-","月")}日</h1>
+                <button onClick={()=>open("历史版本")}>{current.id?"版本 V"+current.id:"示例"} ﹀</button></div>
+              {unsat?<p role="alert">时间冲突，未生成路线。请提前出发或缩短午饭时间。</p>:<>
+              <div className="wx-state"><b>{status}</b>{ended?last.place.name:scene.title}</div>
+              <div className="wx-total"><div className="wx-row">
+                <strong>{current.draft.midway?"剩余行程":"推荐行程"}</strong>
+                <button aria-label="估算依据" onClick={()=>open("估算依据")}>估算依据 ›</button></div>
+                <b>{(route.mm/1e6).toFixed(2)}</b> km　/　<b>{Math.floor(route.seconds/60)}</b> 分 {route.seconds%60} 秒
+              </div>
+              <div className="wx-row"><strong>时间轴</strong><small>{route.stops.length} 个地点 · 13:00 前结束</small></div>
+              <Timeline route={route} scene={scene} onStop={(i,cue)=>{seek(cue);focusPlace(route.stops[i].place);}}/>
+              {current.draft.parcel && !route.stops.some(s=>s.place.place_id==="parcel-station") && <p>时间不足，未安排可选取件。</p>}
+              </>}
+              {memory.linked && <p>关联记忆 · {memory.text}</p>}
+              {current.draft.note && <p>备注 · {current.draft.note}</p>}
+            </>}
+          </div>
+          {current.id && current!==latest ? <button onClick={()=>{view(0);jump(0);}}>回到当前版本</button> :
+            index.draft?.status==="editing" && <button onClick={()=>open("编辑草稿")}>继续草稿 V{index.draft.version}</button>}
+          <div className="wx-pair wx-actions">
+            <button onClick={()=>open("编辑草稿")}><Icon name="edit"/>编辑草稿</button>
+            <button className="wx-primary" disabled={!latest?.route||editable.midway||index.draft?.status!=="confirmed"} onClick={()=>open("中途重排")}><Icon name="swap"/>中途重排</button>
+          </div>
+        </>}
+      </aside>
+      <div className="wx-stage">
+        <div className="wx-toolbar">
+          <button aria-label="查找地点" aria-expanded={panel==="查找地点"} onClick={()=>open(panel==="查找地点"?null:"查找地点")}><Icon name="search"/>查找地点 <kbd>/</kbd></button>
+          <small>空格 播放　 M 路线栏　 Esc 返回</small>
+          <span>步行估算 · 非实时定位</span>
+        </div>
+        <div className="wx-split" data-open={!!panel}>
+          <CampusMap places={places} route={route} frame={frame} playing={playing} reduced={reduced}
+            focus={place} onSelect={focusPlace}/>
+          {panel && <aside className="wx-inspector" tabIndex={-1} aria-label={panel} ref={inspector}>
+            <div className="wx-row wx-title"><h2>{panel}</h2><button aria-label="关闭检查器" onClick={()=>open(null)}>×</button></div>
+            <div key={panel} className="wx-content" data-editor={panel==="编辑草稿"||panel==="中途重排"}>
+              {panel==="查找地点" && <>
+                <input type="search" aria-label="搜索地点或别名" placeholder="地点名称或别名" ref={searchInput} value={query}
+                  onChange={e=>search(e.target.value)} onKeyDown={e=>{if(e.key==="Enter"&&results.length)focusPlace(results[0]);}}/>
+                <p role="status">{results.length ? results.length+" 个地点" : "没有匹配地点，请换个名称或别名。"}</p>
+                {results.map(p=><button className="wx-result" key={p.place_id} onClick={()=>focusPlace(p)}>
+                  <strong>{p.name}</strong><small>{p.aliases.join(" / ")}</small></button>)}
+              </>}
+              {panel==="节点详情" && place && <>
+                <Details route={route} place={place} seek={jump}/>
+                <button className="wx-block" onClick={()=>open(null)}>返回当前路线</button>
+              </>}
+              {panel==="估算依据" && <>
+                <h3>北门 → 主教学楼</h3><p className="wx-callout">200 米 · 120 秒</p>
+                <p>步速 100 米/分。校园快照 v{campus.snapshot.snapshot_version}，按路段累计，开放与通行仅为样例设定。</p>
+                {route.stops.map(s=>s.leg && <p key={s.place.place_id}>至 {s.place.name}　{meters(s.leg.mm)} · {s.leg.seconds} 秒</p>)}
+                <p>预演压缩步行与停留时长，时间轴显示估算时刻。关联备注不影响路程。</p>
+              </>}
+              {panel==="个人记忆" && <>
+                <h3>行程偏好</h3><p>模型服务 · {campus.model}</p><p>仅在本页关联为草稿备注，刷新后清空。不会改动路线或写入账户。</p>
+                <label>偏好内容<textarea maxLength={160} rows={4} value={editing.text}
+                  onChange={e=>editMemory({...editing,text:e.target.value})}/></label>
+                <label className="wx-check"><input type="checkbox" checked={editing.linked}
+                  onChange={e=>editMemory({...editing,linked:e.target.checked})}/>关联到路线草稿</label>
+                <div className="wx-pair"><button onClick={()=>editMemory(memory)}>撤销编辑</button>
+                  <button className="wx-primary" disabled={!editing.text.trim()||editing===memory}
+                    onClick={()=>setMemory(editing)}>应用到本页</button></div>
+                <p role="status" className="wx-callout">{memory.linked?"本页已关联":"本页未关联"} · {memory.text}</p>
+                <button onClick={()=>open("编辑草稿")}>查看草稿</button>
+              </>}
+              {panel==="历史版本" && <>
+                <p>{latest?"最新 V"+latest.id+" · 最近 20 版":"暂无已确认计划"}</p>
+                {versions.slice().reverse().map(v=><button key={v.id} className="wx-result" aria-pressed={previous===v}
+                  onClick={()=>setCompare(v.id)}><strong>V{v.id}　{v.draft.lunch}</strong>
+                  <small>{v.draft.start} · {v.draft.parcel?"取件":"不取件"}</small></button>)}
+                {latest && <><h4>V{previous.id} → V{latest.id}</h4>
+                <Changes before={previous.draft} after={latest.draft}/>
+                <button onClick={()=>{view(previous.id);jump(0);}}>回看 V{previous.id}</button>
+                <button className="wx-primary" onClick={()=>{view(0);jump(0);}}>回到当前版本</button></>}
+              </>}
+              {panel==="角色分镜" && <>
+                <p>选择镜头，定位到同一条路线的步行或停留起点。</p>
+                {route.scenes.map(s=><button key={s.start} className="wx-scene" aria-pressed={scene===s}
+                  onClick={()=>seek(s.start)}><img alt="" width="46" height="52"
+                    src={reduced?"/fox.svg?still":s.leg?"/fox.svg?pose=walk#walk":"/fox.svg?pose=idle#idle"}/>
+                  <span>{s.title}<small>{clock(s.from,true)} · {s.leg?"步行":"停留"}</small></span></button>)}
+                <button className="wx-block" onClick={()=>open(null)}>返回当前路线</button>
+              </>}
+              {(panel==="编辑草稿"||panel==="中途重排") && <Editor campus={campus} current={editable} midway={panel==="中途重排"||editable.midway||!!index.feedback}
+                memory={memory} note={note} cancel={async()=>{
+                  try {setCampus(await loadCampus(campus.account));jump(0);}
+                  catch {open(null);}
+                }} apply={change}/>}
+            </div>
+          </aside>}
+        </div>
+        <div className="wx-bottom" hidden={unsat} style={unsat?{display:"none"}:undefined}>
+          <div className="wx-row wx-key"><span>已预演</span><span>待预演</span><span>停留点</span>
+            <small>分段压缩播放 · 不更新实际进度</small></div>
+          <div className="wx-player">
+            <button className="wx-primary" aria-label={playing?"暂停预演":"播放预演"} onClick={togglePlay}>
+              <Icon name={playing?"pause":"play"}/></button>
+            <div className="wx-progress">
+              <strong>{clock(frame.now,true)}　{ended?"预演结束 · "+last.place.name:scene.title}</strong>
+              <div className="wx-track">
+                <div style={{width:elapsed+"%"}}/>
+                {route.stops.map(s=><i key={s.place.place_id} style={{left:s.cue/total*100+"%"}}/>)}
+                <input type="range" min="0" max="100" step="0.01" value={elapsed} aria-label="路线预演进度"
+                  aria-valuetext={clock(frame.now,true)+" "+stop.place.name} onPointerDown={()=>play(false)}
+                  onChange={e=>seek(Number(e.target.value)/100*total)} onKeyDown={e=>{
+                    if(e.key==="ArrowRight"||e.key==="ArrowLeft"){
+                      e.preventDefault();seek(Math.min(total,Math.max(0,time+(e.key==="ArrowRight"?1:-1))));
+                    }
+                  }}/>
+              </div>
+              <div className="wx-row"><small>{current.draft.start}　{route.stops[0].place.name}</small>
+                <small>{clock(last.leave,true)}　{last.place.name}</small></div>
+            </div>
+            <select aria-label="预演倍速" value={speed} onChange={e=>setSpeed(Number(e.target.value))}>
+              {[.5,1,2,4].map(n=><option key={n} value={n}>{n}×</option>)}</select>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>;
+}

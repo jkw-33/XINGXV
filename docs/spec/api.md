@@ -12,6 +12,7 @@
 | M1 | GET、PATCH /me，POST /me/password | 读取及修改本人资料，核对旧口令后改密 |
 | M2 | GET /spaces、/spaces/{id}/snapshots/{snapshot_id}、/places | 默认快照、指定版本、地点候选与开放规则来源，查询明确空间和快照 |
 | M1 | GET /model/config | 登录后返回 provider、configured、chat_model、embedding_model、embedding_dimensions，不返回密钥和网关地址 |
+| M4 | GET /workspace | 返回当前账户最近的校园日草稿、计划版本摘要和最新手动反馈，用于刷新恢复 |
 | M4 | POST /drafts，GET、PATCH /drafts/{id} | 新建、读取和按预期版本修改，返回缺项、有效条件、版本和确认摘要 |
 | M4 | POST /drafts/{id}/confirm-and-plan | 确认已展示的输入并启动一次规划，返回操作引用 |
 | M4 | GET /operations/{id}，POST /operations/{id}/cancel | 仅所有者可查进度或取消运算，终态不能被迟到结果覆盖 |
@@ -27,6 +28,8 @@
 
 - `GET /spaces/{space_id}/snapshots/{snapshot_id}` 返回指定已发布包。跨空间或不存在的版本返回 404，摘要校验失败返回 503。
 - `GET /places?space_id=campus&snapshot_id={uuid}&q=食堂` 在名称和别名中过滤，返回三个候选及快照、开放规则和来源。省略 q 时返回全部地点。该接口不替用户选定地点。
+
+`GET /workspace` 只返回当前会话账户的最近一份 `template="campus-day"` 草稿、计划版本摘要和最新进度反馈。没有草稿时返回 `{"draft":null,"plan":null,"feedback":null}`。写入请求可带 `X-XINGXV-Account`，其值必须等于当前会话账户 ID，避免切号后的旧标签提交到新账户。
 
 ## 请求示例
 
@@ -77,3 +80,5 @@
 3. 按上方确认示例提交当前草稿的版本、快照、摘要和显式布尔值 `true`。缺项返回 422，快照或摘要不符返回 409。首个请求在事务外同步计算，返回 202 和 `{operation_id,status,result}`。并发请求可以得到 `running`，通过 `GET /operations/{id}` 查询。完成时 `result` 含 `plan_id`、`plan_version`、`plan_version_id` 和 `status`。同版不同 ID 合并到原操作，两个 ID 均可查。失败、取消、超时后原 ID 仍返回该终态，重新确认须换新 ID。
 4. `POST /plans/{id}/progress` 携带计划的 `expected_version`、`current_time`、`location_id`，可带本次新增的 `completed` 和 `skipped` 事项 ID 数组及 `walk_seconds`。仅可跳过可选项。响应 201 含 `progress_id` 与累计进度 `feedback`。用最新 `progress_id` 和计划的 `expected_version` 提交 `POST /plans/{id}/replan`，202 返回待确认的 `draft`。进度锁定日期、当前位置、当前时刻与已处理的事项。复核剩余事项后再次确认，沿用计划 ID 追加版本。
 5. `GET /plans/{id}/versions` 返回 `items` 版本摘要。按版本号读取详情可见输入 `draft`、`timeline`、`route`、`configuration`、`risks` 和 `unsat_reason`。每段路含节点、边、毫米距离、耗时秒与估算来源。取消运算用 `POST /operations/{id}/cancel`，携带本次取消的操作 ID。取消计划另带计划的 `expected_version`，取消后仍可查询历史。
+
+规划计算由 API 进程内的独立 Python 子进程执行。每个 API 进程最多同时运行两次计算，默认单次预算五秒，取消探针间隔至少 250 毫秒。超时、取消、子进程异常和通信异常不会写入路线结果，分别返回稳定终态或 `planner_failed`。

@@ -42,6 +42,7 @@ class Task(Input):
 
 
 class Content(Input):
+    template: Literal["campus-day"] | None = None
     day: date | None = None
     start: Key | None = None
     earliest_start: Second | None = None
