@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Callable
 
-from .space import GraphSnapshot, RouteResult, dijkstra
+from .space import GraphSnapshot, RouteResult, dijkstra, rounded_seconds
 
 
 TASK_KINDS = {"fixed", "required", "optional"}
@@ -68,6 +69,11 @@ class PlanRequest:
     tasks: tuple[PlannerTask, ...] = ()
     destination: str | None = None
     snapshot_id: str | None = None
+    preferred_route: tuple[str, ...] = ()
+    route_preferences: tuple[str, ...] = ()
+    max_detour_seconds: int | None = None
+    cancel_check: Callable[[], bool] | None = None
+    max_expansions: int | None = None
 
     def __post_init__(self) -> None:
         if not self.start:
@@ -82,6 +88,15 @@ class PlanRequest:
             raise ValueError("task IDs must be unique")
         if self.snapshot_id is not None and self.snapshot_id != self.graph.snapshot_id:
             raise ValueError("request snapshot does not match graph")
+        if self.preferred_route and self.route_preferences and self.preferred_route != self.route_preferences:
+            raise ValueError("preferred_route and route_preferences must match")
+        preferences = self.preferred_route or self.route_preferences
+        if isinstance(preferences, str) or any(not isinstance(x, str) or not x for x in preferences):
+            raise ValueError("preferred_route must contain edge IDs")
+        if self.max_detour_seconds is not None and (type(self.max_detour_seconds) is not int or self.max_detour_seconds < 0):
+            raise ValueError("max_detour_seconds must be a non-negative integer")
+        if self.max_expansions is not None and (type(self.max_expansions) is not int or self.max_expansions <= 0):
+            raise ValueError("max_expansions must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -100,7 +115,7 @@ class PlanStep:
 
 @dataclass(frozen=True)
 class PlanResult:
-    status: str  # feasible, infeasible, data_gap
+    status: str  # feasible, infeasible, data_gap, cancelled, timed_out
     steps: tuple[PlanStep, ...] = ()
     selected_task_ids: tuple[str, ...] = ()
     dropped_optional: tuple[tuple[str, str], ...] = ()
@@ -144,8 +159,71 @@ class _Candidate:
     wait: int
 
 
-def deterministic_plan(request: PlanRequest) -> PlanResult:
+def deterministic_plan(
+    request: PlanRequest,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+    max_expansions: int | None = None,
+) -> PlanResult:
+    """Compute one plan and discard candidates when cancellation/budget fires."""
+    cancel = cancel_check or request.cancel_check
+    budget = max_expansions if max_expansions is not None else request.max_expansions
+    if budget is not None and (type(budget) is not int or budget <= 0):
+        raise ValueError("max_expansions must be a positive integer")
+    expanded = 0
+
+    def checkpoint() -> None:
+        nonlocal expanded
+        if cancel is not None and cancel():
+            raise _PlanningStop("cancelled")
+        expanded += 1
+        if budget is not None and expanded > budget:
+            raise _PlanningStop("timed_out")
+
+    try:
+        return _deterministic_plan(request, checkpoint)
+    except _PlanningStop as stop:
+        return PlanResult(stop.status, reasons=("planning cancelled" if stop.status == "cancelled" else "planning budget exhausted",))
+
+
+class _PlanningStop(Exception):
+    def __init__(self, status: str):
+        self.status = status
+
+
+def _preferred_route(graph: GraphSnapshot, start: str, goal: str, edge_ids: tuple[str, ...]) -> RouteResult | None:
+    if not edge_ids:
+        return None
+    by_id = {edge.edge_id: edge for edge in graph.edges}
+    edges = []
+    for edge_id in edge_ids:
+        edge = by_id.get(edge_id)
+        if edge is None:
+            return RouteResult(False, status="data_gap", reason=f"missing preferred edge {edge_id}")
+        edges.append(edge)
+    try:
+        start_node, goal_node = graph.node_for(start), graph.node_for(goal)
+    except KeyError as exc:
+        return RouteResult(False, status="data_gap", reason=str(exc))
+    if not edges or edges[0].from_node != start_node or edges[-1].to_node != goal_node:
+        return None
+    if any(a.to_node != b.from_node for a, b in zip(edges, edges[1:])):
+        return RouteResult(False, status="data_gap", reason="preferred route edges are not contiguous")
+    if any(edge.status != "open" or edge.availability_intervals == () or edge.time_dependent for edge in edges):
+        return RouteResult(False, status="data_gap", reason="preferred route contains unavailable edge")
+    return RouteResult(True, (start_node,) + tuple(edge.to_node for edge in edges), tuple(edge_ids),
+                       sum(edge.length_mm for edge in edges), rounded_seconds(sum(edge.travel_ticks for edge in edges)),
+                       graph.snapshot_id)
+
+
+def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) -> PlanResult:
+    checkpoint()
     graph = request.graph
+    preferences = request.preferred_route or request.route_preferences
+    edge_ids = {edge.edge_id for edge in graph.edges}
+    missing_preferences = tuple(edge_id for edge_id in preferences if edge_id not in edge_ids)
+    if missing_preferences:
+        return PlanResult("data_gap", reasons=(f"missing preferred edge {missing_preferences[0]}",))
     for endpoint in (request.start, request.destination):
         if endpoint is None:
             continue
@@ -182,7 +260,19 @@ def deterministic_plan(request: PlanRequest) -> PlanResult:
     @lru_cache(maxsize=None)
     def route_for(start: str, end: str) -> RouteResult:
         # Each invocation is bound to exactly one immutable graph and cost profile.
-        return dijkstra(graph, start, end)
+        direct = dijkstra(graph, start, end, checkpoint=checkpoint)
+        preferred = _preferred_route(graph, start, end, request.preferred_route or request.route_preferences)
+        if preferred is None:
+            return direct
+        if not preferred.reachable:
+            if start == request.start and end == request.destination:
+                return preferred
+            return direct
+        if not direct.reachable:
+            return direct
+        if request.max_detour_seconds is None or preferred.duration_seconds <= direct.duration_seconds + request.max_detour_seconds:
+            return preferred
+        return direct
 
     def failure(label: str, route: RouteResult) -> None:
         errors = data_gap_reasons if route.status == "data_gap" else hard_failure_reasons
@@ -283,6 +373,7 @@ def deterministic_plan(request: PlanRequest) -> PlanResult:
 
     arrivals_allow_wait = all(graph.nodes[graph.node_for(t.location_id)].allows_waiting for t in tasks)
     for mask, groups in enumerate(states):
+        checkpoint()
         if not groups:
             continue
         remaining = [(i, t) for i, t in enumerate(tasks) if not (mask >> i & 1)]

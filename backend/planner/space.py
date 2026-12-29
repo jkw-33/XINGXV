@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from heapq import heappop, heappush
 from math import hypot
-from typing import Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 
 # At 100 m/min a millimetre takes exactly 3/5000 s. Keep that denominator
@@ -50,6 +50,10 @@ class Edge:
     time_source: str
     snapshot_id: str
     status: str = "open"  # open, closed, unknown
+    # None is static access. Empty windows mean closed all day. Other windows
+    # are intentionally surfaced as a data gap to this static planner.
+    availability: tuple[tuple[int, int], ...] | None = None
+    availability_windows: tuple[tuple[int, int], ...] | None = None
 
     @property
     def travel_ticks(self) -> int:
@@ -68,6 +72,24 @@ class Edge:
             raise ValueError("edge geometry requires at least two coordinates")
         if self.snapshot_id == "":
             raise ValueError("snapshot_id is required")
+        if self.availability is not None and self.availability_windows is not None and self.availability != self.availability_windows:
+            raise ValueError("availability and availability_windows must match")
+        windows = self.availability if self.availability is not None else self.availability_windows
+        previous = -1
+        for start, end in windows or ():
+            if (type(start) is not int or type(end) is not int
+                    or not 0 <= start < end <= 86400 or start < previous):
+                raise ValueError("availability windows must be ordered daily integer intervals")
+            previous = end
+
+    @property
+    def time_dependent(self) -> bool:
+        windows = self.availability if self.availability is not None else self.availability_windows
+        return windows not in (None, (), ((0, 86400),))
+
+    @property
+    def availability_intervals(self) -> tuple[tuple[int, int], ...] | None:
+        return self.availability if self.availability is not None else self.availability_windows
 
 
 @dataclass(frozen=True)
@@ -143,7 +165,7 @@ class GraphSnapshot:
         return tuple(sorted((e for e in self.edges if e.from_node == node_id), key=lambda e: e.edge_id))
 
 
-def dijkstra(graph: GraphSnapshot, start: str, goal: str) -> RouteResult:
+def dijkstra(graph: GraphSnapshot, start: str, goal: str, *, checkpoint: Callable[[], None] | None = None) -> RouteResult:
     """Return the stable shortest route between node or location identifiers.
 
     Cost is exact travel time, with distance as a secondary metric. Equal
@@ -162,6 +184,8 @@ def dijkstra(graph: GraphSnapshot, start: str, goal: str) -> RouteResult:
     best: dict[str, tuple[int, int, tuple[str, ...], tuple[str, ...]]] = {}
     unknown_outcome = False
     while heap:
+        if checkpoint is not None:
+            checkpoint()
         duration, distance, edge_seq, node_seq, node = heappop(heap)
         signature = (duration, distance, edge_seq, node_seq)
         if node in best and signature >= best[node]:
@@ -173,6 +197,11 @@ def dijkstra(graph: GraphSnapshot, start: str, goal: str) -> RouteResult:
             if edge.status == "closed":
                 continue
             if edge.status == "unknown":
+                unknown_outcome = True
+                continue
+            if edge.availability_intervals == ():
+                continue
+            if edge.time_dependent:
                 unknown_outcome = True
                 continue
             next_sig = (
