@@ -7,9 +7,8 @@ runs byte-for-byte comparable after serialization.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from itertools import count
-from typing import Iterable, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
 
 from .space import GraphSnapshot, RouteResult, dijkstra
 
@@ -28,7 +27,7 @@ class PlannerTask:
     window_end: int | None = None
     fixed_start: int | None = None
     fixed_end: int | None = None
-    priority: int = 0
+    priority: int = 1
     open_status: str = "open"
 
     def __post_init__(self) -> None:
@@ -36,21 +35,24 @@ class PlannerTask:
             raise ValueError("task_id and location_id are required")
         if self.kind not in TASK_KINDS:
             raise ValueError("kind must be fixed, required, or optional")
-        if self.duration_seconds < 0:
+        for value in (self.window_start, self.window_end, self.fixed_start, self.fixed_end):
+            if value is not None and (type(value) is not int or not 0 <= value <= 86400):
+                raise ValueError("expected a time within one day in integer seconds")
+        if type(self.duration_seconds) is not int or self.duration_seconds < 0:
             raise ValueError("duration must be non-negative")
         if self.open_status not in {"open", "closed", "unknown"}:
             raise ValueError("open_status must be open, closed, or unknown")
         if self.window_start is not None and self.window_end is not None and self.window_start > self.window_end:
             raise ValueError("window_start must not exceed window_end")
         if self.kind == "fixed":
-            if self.fixed_start is None or self.fixed_end is None or self.fixed_end < self.fixed_start:
+            if self.fixed_start is None or self.fixed_end is None or self.fixed_end <= self.fixed_start:
                 raise ValueError("fixed task requires a valid fixed interval")
             if self.duration_seconds and self.duration_seconds != self.fixed_end - self.fixed_start:
                 raise ValueError("fixed duration must match its interval")
         elif self.duration_seconds <= 0:
             raise ValueError("required and optional tasks need positive duration")
-        if self.priority < 0:
-            raise ValueError("priority must be non-negative")
+        if type(self.priority) is not int or self.priority < (1 if self.kind == "optional" else 0):
+            raise ValueError("priority must be an integer and positive for optional tasks")
 
     @property
     def effective_duration(self) -> int:
@@ -68,7 +70,10 @@ class PlanRequest:
     snapshot_id: str | None = None
 
     def __post_init__(self) -> None:
-        if self.latest_end < self.earliest_start:
+        if not self.start:
+            raise ValueError("start is required")
+        if (type(self.earliest_start) is not int or type(self.latest_end) is not int
+                or not 0 <= self.earliest_start <= self.latest_end <= 86400):
             raise ValueError("latest_end must not precede earliest_start")
         if len(self.tasks) > 10:
             raise ValueError("at most ten tasks are supported")
@@ -132,7 +137,6 @@ class PlanResult:
 class _Candidate:
     steps: list[PlanStep]
     selected: list[str]
-    dropped: list[tuple[str, str]]
     now: int
     place: str
     distance: int
@@ -142,42 +146,47 @@ class _Candidate:
 
 def deterministic_plan(request: PlanRequest) -> PlanResult:
     graph = request.graph
-    # Validate location facts before search.  Optional uncertainty is a normal
-    # skip reason, while a hard item or destination blocks a sound conclusion.
-    for task in request.tasks:
-        place = graph.locations.get(task.location_id)
-        state = task.open_status if task.open_status != "open" else (place.status if place else "unknown")
-        if place is None and task.kind != "optional":
-            return PlanResult("data_gap", reasons=(f"missing location {task.location_id} for {task.task_id}",))
-        if state == "unknown" and task.kind != "optional":
-            return PlanResult("data_gap", reasons=(f"opening status unknown for {task.task_id}",))
-        if state == "closed" and task.kind != "optional":
-            return PlanResult("infeasible", reasons=(f"location closed for {task.task_id}",))
-    if request.destination and request.destination not in graph.nodes and request.destination not in graph.locations:
-        return PlanResult("data_gap", reasons=(f"missing destination {request.destination}",))
+    for endpoint in (request.start, request.destination):
+        if endpoint is None:
+            continue
+        place = graph.locations.get(endpoint)
+        if (place is None and endpoint not in graph.nodes) or (place and place.status == "unknown"):
+            return PlanResult("data_gap", reasons=(f"unknown endpoint {endpoint}",))
+        if place and place.status == "closed":
+            return PlanResult("infeasible", reasons=(f"endpoint closed: {endpoint}",))
 
-    fixed = sorted((t for t in request.tasks if t.kind == "fixed"), key=lambda t: (t.fixed_start or 0, t.task_id))
-    if any(a.fixed_start == b.fixed_start and a.task_id != b.task_id for a, b in zip(fixed, fixed[1:])):
-        return PlanResult("infeasible", reasons=("fixed events overlap at the same start",))
-    task_order = tuple(sorted(request.tasks, key=lambda t: t.task_id))
-    best: _Candidate | None = None
+    unavailable = {}
+    tasks = []
+    for task in sorted(request.tasks, key=lambda t: t.task_id):
+        place = graph.locations.get(task.location_id)
+        states = (task.open_status, place.status if place else "unknown")
+        if "closed" in states:
+            reason = "location closed"
+        elif "unknown" in states:
+            reason = "opening status unknown" if place else "missing location"
+        else:
+            tasks.append(task)
+            continue
+        if task.kind != "optional":
+            status = "infeasible" if "closed" in states else "data_gap"
+            return PlanResult(status, reasons=(f"{task.task_id}: {reason}",))
+        unavailable[task.task_id] = reason
+
+    fixed = sorted((t for t in tasks if t.kind == "fixed"), key=lambda t: t.fixed_start)
+    if any(a.fixed_end > b.fixed_start for a, b in zip(fixed, fixed[1:])):
+        return PlanResult("infeasible", reasons=("fixed events overlap",))
+
     hard_failure_reasons: set[str] = set()
     data_gap_reasons: set[str] = set()
-    optional_unknown = {
-        t.task_id: "opening status unknown" for t in request.tasks
-        if t.kind == "optional" and (t.open_status == "unknown" or (graph.locations.get(t.location_id) and graph.locations[t.location_id].status == "unknown"))
-    }
-    optional_closed = {
-        t.task_id: "location closed" for t in request.tasks
-        if t.kind == "optional" and (t.open_status == "closed" or (graph.locations.get(t.location_id) and graph.locations[t.location_id].status == "closed"))
-    }
 
-    def candidate_key(c: _Candidate) -> tuple:
-        value = sum(next(t.priority for t in request.tasks if t.task_id == i) for i in c.selected if next(t.kind for t in request.tasks if t.task_id == i) == "optional")
-        starts = tuple((s.task_id or "", s.start) for s in c.steps if s.step_type == "task")
-        edges = tuple(e for s in c.steps for e in s.edge_ids)
-        # Maximise value, then minimise walking/waiting, then stable IDs/times.
-        return (-value, c.distance, c.wait, starts, edges, tuple(c.selected))
+    @lru_cache(maxsize=None)
+    def route_for(start: str, end: str) -> RouteResult:
+        # Each invocation is bound to exactly one immutable graph and cost profile.
+        return dijkstra(graph, start, end)
+
+    def failure(label: str, route: RouteResult) -> None:
+        errors = data_gap_reasons if route.status == "data_gap" else hard_failure_reasons
+        errors.add(f"{label}: {route.status}")
 
     def add_wait(c: _Candidate, target: int) -> _Candidate | None:
         if target <= c.now:
@@ -186,26 +195,27 @@ def deterministic_plan(request: PlanRequest) -> PlanResult:
         if not graph.nodes[current_node].allows_waiting:
             return None
         wait = target - c.now
-        return _Candidate(c.steps + [PlanStep("wait", None, c.place, c.place, c.now, target, duration_seconds=wait)], c.selected[:], c.dropped[:], target, c.place, c.distance, c.travel, c.wait + wait)
+        return _Candidate(c.steps + [PlanStep("wait", None, c.place, c.place, c.now, target, duration_seconds=wait)], c.selected[:], target, c.place, c.distance, c.travel, c.wait + wait)
 
     def execute(c: _Candidate, task: PlannerTask) -> _Candidate | None:
-        place = graph.locations.get(task.location_id)
-        if place is None:
-            return None
-        state = task.open_status if task.open_status != "open" else place.status
-        if state != "open":
-            return None
-        route = dijkstra(graph, c.place, task.location_id)
+        route = route_for(c.place, task.location_id)
         if not route.reachable:
-            hard_failure_reasons.add(f"{task.task_id}: {route.status}")
+            failure(task.task_id, route)
             return None
+        target = task.fixed_start if task.kind == "fixed" else task.window_start
+        if target is not None and not graph.nodes[graph.node_for(task.location_id)].allows_waiting:
+            delayed = add_wait(c, target - route.duration_seconds)
+            if delayed is None:
+                data_gap_reasons.add(f"{task.task_id}: waiting requires another route")
+                return None
+            c = delayed
         now = c.now
         steps = c.steps[:]
-        if route.duration_seconds:
+        if route.edge_path:
             end = now + route.duration_seconds
             steps.append(PlanStep("travel", None, c.place, task.location_id, now, end, route.edge_path, route.node_path, route.duration_seconds))
             now = end
-        candidate = _Candidate(steps, c.selected[:], c.dropped[:], now, task.location_id, c.distance + (route.distance_mm or 0), c.travel + (route.duration_seconds or 0), c.wait)
+        candidate = _Candidate(steps, c.selected[:], now, task.location_id, c.distance + (route.distance_mm or 0), c.travel + (route.duration_seconds or 0), c.wait)
         if task.kind == "fixed":
             assert task.fixed_start is not None and task.fixed_end is not None
             if now > task.fixed_start:
@@ -239,52 +249,82 @@ def deterministic_plan(request: PlanRequest) -> PlanResult:
         candidate.now = end
         return candidate
 
-    def search(c: _Candidate, remaining: tuple[PlannerTask, ...], fixed_index: int) -> None:
-        nonlocal best
-        if not remaining:
-            final = c
-            if request.destination:
-                route = dijkstra(graph, c.place, request.destination)
-                if not route.reachable:
-                    hard_failure_reasons.add(f"destination: {route.status}")
-                    return
-                if route.duration_seconds:
-                    end = c.now + route.duration_seconds
-                    final = _Candidate(c.steps + [PlanStep("travel", None, c.place, request.destination, c.now, end, route.edge_path, route.node_path, route.duration_seconds)], c.selected[:], c.dropped[:], end, request.destination, c.distance + (route.distance_mm or 0), c.travel + (route.duration_seconds or 0), c.wait)
-            if final.now > request.latest_end:
-                hard_failure_reasons.add("plan exceeds latest end")
-                return
-            if best is None or candidate_key(final) < candidate_key(best):
-                best = final
-            return
-        # Fixed tasks can only be consumed in temporal order.
-        for i, task in enumerate(remaining):
-            if task.kind == "fixed" and task not in fixed[:fixed_index + 1]:
-                continue
-            if task.kind == "fixed" and task != fixed[fixed_index]:
-                continue
-            state = task.open_status if task.open_status != "open" else (graph.locations.get(task.location_id).status if graph.locations.get(task.location_id) else "unknown")
-            if task.kind == "optional" and state != "open":
-                reason = optional_unknown.get(task.task_id) or optional_closed.get(task.task_id) or "not selected"
-                search(_Candidate(c.steps[:], c.selected[:], c.dropped + [(task.task_id, reason)], c.now, c.place, c.distance, c.travel, c.wait), remaining[:i] + remaining[i+1:], fixed_index)
-                continue
-            next_candidate = execute(c, task)
-            if next_candidate is not None:
-                search(next_candidate, remaining[:i] + remaining[i+1:], fixed_index + (1 if task.kind == "fixed" else 0))
-            if task.kind == "optional":
-                search(_Candidate(c.steps[:], c.selected[:], c.dropped + [(task.task_id, "lower total utility" if state == "open" else "unavailable")], c.now, c.place, c.distance, c.travel, c.wait), remaining[:i] + remaining[i+1:], fixed_index)
+    # One mask per selected set. Stopping at any complete hard set is the
+    # unique way to omit the remaining optional tasks, independent of order.
+    required = sum(1 << i for i, t in enumerate(tasks) if t.kind != "optional")
+    states = [{} for _ in range(1 << len(tasks))]
+    initial = _Candidate([], [], request.earliest_start, request.start, 0, 0, 0)
+    states[0][request.start] = {initial.now: initial}
+    best = best_key = None
 
-    initial = _Candidate([], [], [], request.earliest_start, request.start, 0, 0, 0)
-    search(initial, task_order, 0)
+    def rank(c):
+        # For the same ordered IDs routing and earliest valid starts are deterministic.
+        return c.distance, c.wait, c.selected
+
+    def finish(c, utility):
+        nonlocal best, best_key
+        if request.destination is not None:
+            route = route_for(c.place, request.destination)
+            if not route.reachable:
+                failure("destination", route)
+                return
+            if route.edge_path:
+                end = c.now + route.duration_seconds
+                travel = PlanStep("travel", None, c.place, request.destination, c.now, end,
+                                  route.edge_path, route.node_path, route.duration_seconds)
+                c = _Candidate(c.steps + [travel], c.selected, end, request.destination,
+                               c.distance + route.distance_mm, c.travel + route.duration_seconds, c.wait)
+        if c.now > request.latest_end:
+            hard_failure_reasons.add("plan exceeds latest end")
+            return
+        key = (-utility, *rank(c))
+        if best_key is None or key < best_key:
+            best, best_key = c, key
+
+    arrivals_allow_wait = all(graph.nodes[graph.node_for(t.location_id)].allows_waiting for t in tasks)
+    for mask, groups in enumerate(states):
+        if not groups:
+            continue
+        remaining = [(i, t) for i, t in enumerate(tasks) if not (mask >> i & 1)]
+        first_fixed = min((t.fixed_start for _, t in remaining if t.kind == "fixed"), default=None)
+        choices = [(i, t) for i, t in remaining if t.kind != "fixed" or t.fixed_start == first_fixed]
+        utility = sum(t.priority for i, t in enumerate(tasks) if t.kind == "optional" and mask >> i & 1)
+        for place, arrivals in groups.items():
+            # Strictly shorter walks dominate later arrivals only where we can
+            # reproduce their schedule by waiting. Equal distances may tie on wait.
+            can_wait = arrivals_allow_wait and graph.nodes[graph.node_for(place)].allows_waiting
+            shortest = None
+            for now in sorted(arrivals):
+                c = arrivals[now]
+                if can_wait and shortest is not None and c.distance > shortest:
+                    continue
+                shortest = c.distance if shortest is None else min(shortest, c.distance)
+                if mask & required == required:
+                    finish(c, utility)
+                for i, task in choices:
+                    nxt = execute(c, task)
+                    if nxt is None:
+                        continue
+                    if nxt.now > request.latest_end:
+                        hard_failure_reasons.add(f"{task.task_id}: exceeds latest end")
+                        continue
+                    bucket = states[mask | (1 << i)].setdefault(nxt.place, {})
+                    old = bucket.get(nxt.now)
+                    if old is None or rank(nxt) < rank(old):
+                        bucket[nxt.now] = nxt
+        groups.clear()
+
     if best is None:
-        return PlanResult("infeasible", reasons=tuple(sorted(hard_failure_reasons)) or ("no schedule satisfies all hard constraints",))
-    # Add optional items omitted by the selected branch.  Keep deterministic ID order.
-    selected_set = set(best.selected)
-    dropped = list(best.dropped)
-    for task in request.tasks:
-        if task.kind == "optional" and task.task_id not in selected_set and not any(x[0] == task.task_id for x in dropped):
-            dropped.append((task.task_id, "lower total utility"))
-    return PlanResult("feasible", tuple(best.steps), tuple(best.selected), tuple(sorted(dropped)), total_distance_mm=best.distance, total_travel_seconds=best.travel, total_wait_seconds=best.wait)
+        if data_gap_reasons:
+            return PlanResult("data_gap", reasons=tuple(sorted(data_gap_reasons)))
+        return PlanResult("infeasible", reasons=tuple(sorted(hard_failure_reasons)) or ("no feasible schedule",))
+    dropped = tuple(sorted(
+        (t.task_id, unavailable.get(t.task_id, "not selected under constraints and priority"))
+        for t in request.tasks if t.kind == "optional" and t.task_id not in best.selected
+    ))
+    return PlanResult("feasible", tuple(best.steps), tuple(best.selected), dropped,
+                      total_distance_mm=best.distance, total_travel_seconds=best.travel,
+                      total_wait_seconds=best.wait)
 
 
 plan = deterministic_plan
