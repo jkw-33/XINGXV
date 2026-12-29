@@ -125,7 +125,7 @@ def claim_embedding(db, user_id: str, memory_id: UUID, payload: EmbeddingRequest
 def finish_embedding(db, user_id: str, memory_id: UUID, operation_id: UUID,
                      content_version: int, vector: list[float], settings) -> dict[str, Any]:
     if settings.embedding_dimensions != 4096:
-        raise ApiError(503, "embedding_config_invalid", "向量维度必须为 4096")
+        raise ModelGatewayError("embedding dimensions must be 4096")
     literal = _vector_literal(vector)
     current = _memory_row(db, user_id, memory_id)
     if not current or current[6] != content_version or current[7] != "active":

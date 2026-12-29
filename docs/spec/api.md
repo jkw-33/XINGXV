@@ -85,8 +85,10 @@
 
 ### M5 意图提案
 
-`POST /intent` 当前提供无密钥的确定性校园模板解析。请求体为 `message`，可带 `conversation_id`、`draft_id` 和 `draft_version`。服务只读取当前账户的校园快照及草稿，不调用模型、不写入草稿，也不替用户确认。响应固定包含 `intent`、`entities`、`proposals`、`evidence`、`missing_fields`、`requires_confirmation`、`conversation_id`、`draft` 和 `snapshot_id`。地点名称或别名匹配多个地点时返回全部候选并要求补充地点，提案只表示待审核的字段变更。携带过期 `draft_version` 返回 409 `version_conflict`，跨账户草稿按不存在处理。
+`POST /intent` 默认提供无密钥的确定性校园模板解析。请求体为 `message`，可带 `conversation_id`、`draft_id`、`draft_version` 和显式的 `use_model=true`。默认模式只读取当前账户的校园快照及草稿，不调用模型、不写入草稿，也不替用户确认。`use_model=true` 才会把必要消息、当前草稿摘要和校园地点候选发送到已配置的硅基流动对话模型。模型响应必须是契约 JSON，未知地点、越权字段或非法结构会被拒绝。未配置密钥返回 `503 model_not_configured`，供应商失败或非法响应返回 `503 model_unavailable`。响应固定包含 `intent`、`entities`、`proposals`、`evidence`、`missing_fields`、`requires_confirmation`、`conversation_id`、`draft` 和 `snapshot_id`。地点名称或别名匹配多个地点时返回全部候选并要求补充地点，提案只表示待审核的字段变更。携带过期 `draft_version` 返回 409 `version_conflict`，跨账户草稿按不存在处理。
 
 ### M6 记忆候选
 
-候选接口只处理当前账户的结构化记录。`POST /memory-candidates` 需要 `operation_id`、`entity_key`、`memory_type` 和 JSON `value`，可带 `space_id`、`scope` 与 `source`。候选初始为 `pending`，重复同一操作 ID 与请求摘要会返回原候选。`POST /memory-candidates/{id}/confirm` 在一个事务内创建 `active` 记忆、写入接受记录并将候选标记为 `accepted`。`POST /memory-candidates/{id}/reject` 只标记候选为 `rejected`，不创建有效记忆。`POST /memories/{id}/disable` 将记忆设为 `inactive`，`DELETE /memories/{id}` 使用可恢复的 `deleted` 墓碑保留最小历史。所有写操作都需要独立 `operation_id`，不同账户或不同请求不得复用。当前不调用向量服务，`GET /memories` 返回 `vector_search: "not_configured"`。
+候选接口只处理当前账户的结构化记录。`POST /memory-candidates` 需要 `operation_id`、`entity_key`、`memory_type` 和 JSON `value`，可带 `space_id`、`scope` 与 `source`。候选初始为 `pending`，重复同一操作 ID 与请求摘要会返回原候选。`POST /memory-candidates/{id}/confirm` 在一个事务内创建 `active` 记忆、写入接受记录并将候选标记为 `accepted`。`POST /memory-candidates/{id}/reject` 只标记候选为 `rejected`，不创建有效记忆。`POST /memories/{id}/disable` 将记忆设为 `inactive`，`DELETE /memories/{id}` 使用可恢复的 `deleted` 墓碑保留最小历史。所有写操作都需要独立 `operation_id`，不同账户或不同请求不得复用。
+
+`GET /memories/search` 默认按账户、状态、空间和实体做结构化过滤。传 `semantic=true` 时，服务只在已配置硅基流动向量模型的情况下发送查询文本，按当前账户的 `memory_embeddings` 做相似度排序。未配置密钥或向量服务失败时保留结构化结果，并在 `vector_search` 返回 `not_configured` 或 `unavailable`。`POST /memories/{id}/embed` 需要 `operation_id`，先在事务外调用 Qwen 向量模型，再在短事务内写入 4096 维向量。记忆内容变化、停用或跨账户访问会拒绝写入。

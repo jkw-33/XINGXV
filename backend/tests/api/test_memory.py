@@ -130,3 +130,27 @@ def test_semantic_search_degrades_without_key(client, monkeypatch):
     response = client.get("/api/v1/memories/search?semantic=true&query=lunch")
     assert response.status_code == 200
     assert response.json()["vector_search"] == "not_configured"
+
+
+def test_invalid_embedding_is_rejected_without_publishing(client, monkeypatch):
+    _, row = candidate(client)
+    accepted = client.post(f"/api/v1/memory-candidates/{row['candidate_id']}/confirm",
+                           json={"operation_id": str(uuid4())}).json()["memory"]
+
+    class BadEmbeddingGateway:
+        configured = True
+        settings = type("Settings", (), {"embedding_model": "Qwen/test", "embedding_dimensions": 4096})()
+
+        def embed(self, texts):
+            return [[0.0] * 10]
+
+    monkeypatch.setattr(main, "SiliconFlowGateway", BadEmbeddingGateway)
+    operation_id = str(uuid4())
+    response = client.post(f"/api/v1/memories/{accepted['memory_id']}/embed",
+                           json={"operation_id": operation_id})
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "embedding_invalid"
+    retry = client.post(f"/api/v1/memories/{accepted['memory_id']}/embed",
+                        json={"operation_id": operation_id})
+    assert retry.status_code == 409
+    assert retry.json()["error"]["code"] == "operation_terminal"
