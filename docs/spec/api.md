@@ -19,7 +19,7 @@
 | M4 | GET /plans/{id}/versions、/plans/{id}/versions/{version} | 按原快照读历史，返回路线、解释与风险 |
 | M4 | POST /plans/{id}/progress、/plans/{id}/replan、/plans/{id}/cancel | 记录手动反馈、创建待确认的新草稿版本或取消计划，保留旧版 |
 | M5 | POST /intent | 输入消息、会话和草稿版本，输出意图、实体候选、修改提案、依据、缺项与确认要求，不替用户确认 |
-| M6 | GET /memories、/memory-candidates，POST /memory-candidates | 查询有效偏好、查看或提出候选 |
+| M6 | GET /memories、/memory-candidates，POST /memory-candidates | 查询有效偏好、查看或提出候选。当前提供结构化候选，向量召回未接入 |
 | M6 | POST /memory-candidates/{id}/confirm、/memory-candidates/{id}/reject、/memories/{id}/disable，DELETE /memories/{id} | 个人记忆操作独立确认，绑定目标版本与动作。拒绝候选不产生有效记忆 |
 
 ## 校园只读接口
@@ -82,3 +82,11 @@
 5. `GET /plans/{id}/versions` 返回 `items` 版本摘要。按版本号读取详情可见输入 `draft`、`timeline`、`route`、`configuration`、`risks` 和 `unsat_reason`。每段路含节点、边、毫米距离、耗时秒与估算来源。取消运算用 `POST /operations/{id}/cancel`，携带本次取消的操作 ID。取消计划另带计划的 `expected_version`，取消后仍可查询历史。
 
 规划计算由 API 进程内的独立 Python 子进程执行。每个 API 进程最多同时运行两次计算，默认单次预算五秒，取消探针间隔至少 250 毫秒。超时、取消、子进程异常和通信异常不会写入路线结果，分别返回稳定终态或 `planner_failed`。
+
+### M5 意图提案
+
+`POST /intent` 当前提供无密钥的确定性校园模板解析。请求体为 `message`，可带 `conversation_id`、`draft_id` 和 `draft_version`。服务只读取当前账户的校园快照及草稿，不调用模型、不写入草稿，也不替用户确认。响应固定包含 `intent`、`entities`、`proposals`、`evidence`、`missing_fields`、`requires_confirmation`、`conversation_id`、`draft` 和 `snapshot_id`。地点名称或别名匹配多个地点时返回全部候选并要求补充地点，提案只表示待审核的字段变更。携带过期 `draft_version` 返回 409 `version_conflict`，跨账户草稿按不存在处理。
+
+### M6 记忆候选
+
+候选接口只处理当前账户的结构化记录。`POST /memory-candidates` 需要 `operation_id`、`entity_key`、`memory_type` 和 JSON `value`，可带 `space_id`、`scope` 与 `source`。候选初始为 `pending`，重复同一操作 ID 与请求摘要会返回原候选。`POST /memory-candidates/{id}/confirm` 在一个事务内创建 `active` 记忆、写入接受记录并将候选标记为 `accepted`。`POST /memory-candidates/{id}/reject` 只标记候选为 `rejected`，不创建有效记忆。`POST /memories/{id}/disable` 将记忆设为 `inactive`，`DELETE /memories/{id}` 使用可恢复的 `deleted` 墓碑保留最小历史。所有写操作都需要独立 `operation_id`，不同账户或不同请求不得复用。当前不调用向量服务，`GET /memories` 返回 `vector_search: "not_configured"`。

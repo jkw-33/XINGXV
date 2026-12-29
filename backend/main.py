@@ -23,7 +23,9 @@ from starlette.exceptions import HTTPException
 
 from app.auth_guards import AuthRateLimiter, same_origin_write, secure_transport, source_address
 from app.campus import read_snapshot
+from app.intent import IntentRequest, propose, resolve_draft
 from app.manual import ApiError, Change, Confirmation, Create, Edit, Progress, Replan, Write
+from app.memory import CandidateDecision, MemoryInput, _memory_action, create_candidate, decide_candidate, list_candidates, list_memories
 from app.workflow import Workflow, latest, operation, require, versions
 from model_gateway import ModelSettings
 
@@ -572,7 +574,6 @@ def model_config(session: SessionUser = Depends(current_session)) -> dict[str, o
         raise ApiError(500, "invalid_model_config", "模型配置无效") from exc
 
 
-
 def workflow(request: Request, session: SessionUser = Depends(current_session)) -> Workflow:
     # A stale tab must never submit its draft under a newly logged-in account.
     expected = request.headers.get("X-XINGXV-Account")
@@ -584,9 +585,71 @@ def workflow(request: Request, session: SessionUser = Depends(current_session)) 
     return Workflow(store, session)
 
 
+@app.post("/api/v1/intent")
+def intent(payload: IntentRequest, flow: Workflow = Depends(workflow)) -> dict[str, Any]:
+    """Return a reviewable deterministic proposal without calling models or writing state."""
+    with flow.store.connect() as db:
+        draft = None
+        snapshot_id = None
+        if payload.draft_id is not None:
+            draft = resolve_draft(db, flow.uid, payload.draft_id, payload.draft_version)
+            snapshot_id = uuid.UUID(str(draft["snapshot_id"]))
+        data = read_snapshot(db, "campus", snapshot_id)
+        if data is None:
+            raise ApiError(404, "snapshot_not_found", "空间或已发布快照不存在")
+    result = propose(payload.message, data["locations"], draft)
+    return {**result, "conversation_id": str(payload.conversation_id) if payload.conversation_id else None,
+            "draft": {"draft_id": str(payload.draft_id), "version": draft["version"]} if draft else None,
+            "snapshot_id": data["snapshot_id"]}
+
+
 @app.get("/api/v1/workspace")
 def read_workspace(flow: Workflow = Depends(workflow)):
     return flow.workspace()
+
+
+@app.get("/api/v1/memories")
+def read_memories(status: str = "active", flow: Workflow = Depends(workflow)):
+    with flow.store.connect() as db:
+        return list_memories(db, flow.uid, status)
+
+
+@app.get("/api/v1/memory-candidates")
+def read_memory_candidates(status: str = "pending", flow: Workflow = Depends(workflow)):
+    with flow.store.connect() as db:
+        return list_candidates(db, flow.uid, status)
+
+
+@app.post("/api/v1/memory-candidates", status_code=201)
+def create_memory_candidate(payload: MemoryInput, flow: Workflow = Depends(workflow)):
+    with flow.write() as db:
+        return create_candidate(db, flow.uid, payload)
+
+
+@app.post("/api/v1/memory-candidates/{candidate_id}/confirm")
+def confirm_memory_candidate(candidate_id: uuid.UUID, payload: CandidateDecision,
+                             flow: Workflow = Depends(workflow)):
+    with flow.write() as db:
+        return decide_candidate(db, flow.uid, candidate_id, payload, "accepted")
+
+
+@app.post("/api/v1/memory-candidates/{candidate_id}/reject")
+def reject_memory_candidate(candidate_id: uuid.UUID, payload: CandidateDecision,
+                            flow: Workflow = Depends(workflow)):
+    with flow.write() as db:
+        return decide_candidate(db, flow.uid, candidate_id, payload, "rejected")
+
+
+@app.post("/api/v1/memories/{memory_id}/disable")
+def disable_memory(memory_id: uuid.UUID, payload: CandidateDecision, flow: Workflow = Depends(workflow)):
+    with flow.write() as db:
+        return _memory_action(db, flow.uid, memory_id, payload, "disable")
+
+
+@app.delete("/api/v1/memories/{memory_id}")
+def delete_memory(memory_id: uuid.UUID, payload: CandidateDecision, flow: Workflow = Depends(workflow)):
+    with flow.write() as db:
+        return _memory_action(db, flow.uid, memory_id, payload, "delete")
 
 
 @app.post("/api/v1/drafts", status_code=201)
