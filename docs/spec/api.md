@@ -50,3 +50,30 @@
 - 409 区分版本冲突、确认过期和幂等键内容不一致。422 区分缺项、歧义与超限。数据缺失用 `data_gap` 指明字段或路段。模型响应非法、上游超时与工具失败分别标识阶段，保留用户草稿。
 - 错误统一包含稳定错误码、可读说明、阶段、可重试性和请求标识。仅在获准访问时返回字段、实体和当前版本。不得以模型生成文本充当错误码。
 - 前端仅消费当前账户与视图匹配的响应，以请求序号丢弃晚到内容。模型停用时表单、历史和规划接口独立工作。
+
+## M4 手动规划
+
+手动接口使用 PostgreSQL 会话和已发布快照，不读取模型配置。下列写入均需独立的 UUID `operation_id`、同源 Cookie 和请求头，见[认证说明](../backend-m1.md)。同一请求的网络重试复用原 ID。不同动作、目标或内容复用同一 ID 返回 409 `idempotency_conflict`。
+
+1. `POST /drafts` 返回 201，以下示例使用当时的默认校园快照。可另传 `snapshot_id` 固定已发布版本。允许空草稿。响应的 `draft` 包含 `draft_id`、`version`、`draft_version_id`、`status`、`title`、`content`、`space_id`、`snapshot_id`、`package_sha256`、`timezone`、`progress`、`missing_fields` 和 `input_digest`。通过 `GET /drafts/{id}` 读回。
+
+```json
+{
+  "operation_id": "f4b93876-830f-4feb-adc5-5e45f05df17a",
+  "space_id": "campus",
+  "content": {
+    "day": "2026-12-30",
+    "start": "north-gate",
+    "earliest_start": 28800,
+    "tasks": [
+      {"task_id": "visit", "kind": "required", "location_id": "main-teaching-building", "duration_seconds": 60}
+    ],
+    "destination": "parcel-station"
+  }
+}
+```
+
+2. `PATCH /drafts/{id}` 带当前草稿的 `expected_version`，可传 `title` 和整份 `content`。日期、起点、日内出发秒及至少一个事项或终点需在确认前补齐。`latest_end` 缺省 86400。事项最多 10 个，须带唯一稳定 `task_id`、地点和类型，可带标题。必做 `required` 和可选 `optional` 提供正时长，可带 `window_start`、`window_end` 和正整数 `priority`（默认 1）。固定事件 `fixed` 提供 `fixed_start` 与 `fixed_end`。地点用快照中的地点 ID。版本不符返回 409 和 `current_version`。
+3. 按上方确认示例提交当前草稿的版本、快照、摘要和显式布尔值 `true`。缺项返回 422，快照或摘要不符返回 409。首个请求在事务外同步计算，返回 202 和 `{operation_id,status,result}`。并发请求可以得到 `running`，通过 `GET /operations/{id}` 查询。完成时 `result` 含 `plan_id`、`plan_version`、`plan_version_id` 和 `status`。同版不同 ID 合并到原操作，两个 ID 均可查。失败、取消、超时后原 ID 仍返回该终态，重新确认须换新 ID。
+4. `POST /plans/{id}/progress` 携带计划的 `expected_version`、`current_time`、`location_id`，可带本次新增的 `completed` 和 `skipped` 事项 ID 数组及 `walk_seconds`。仅可跳过可选项。响应 201 含 `progress_id` 与累计进度 `feedback`。用最新 `progress_id` 和计划的 `expected_version` 提交 `POST /plans/{id}/replan`，202 返回待确认的 `draft`。进度锁定日期、当前位置、当前时刻与已处理的事项。复核剩余事项后再次确认，沿用计划 ID 追加版本。
+5. `GET /plans/{id}/versions` 返回 `items` 版本摘要。按版本号读取详情可见输入 `draft`、`timeline`、`route`、`configuration`、`risks` 和 `unsat_reason`。每段路含节点、边、毫米距离、耗时秒与估算来源。取消运算用 `POST /operations/{id}/cancel`，携带本次取消的操作 ID。取消计划另带计划的 `expected_version`，取消后仍可查询历史。

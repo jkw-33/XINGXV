@@ -23,6 +23,8 @@ from starlette.exceptions import HTTPException
 
 from app.auth_guards import AuthRateLimiter, same_origin_write, secure_transport, source_address
 from app.campus import read_snapshot
+from app.manual import ApiError, Change, Confirmation, Create, Edit, Progress, Replan, Write
+from app.workflow import Workflow, latest, operation, require, versions
 from model_gateway import ModelSettings
 
 app = FastAPI(title="XINGXV", docs_url=None, redoc_url=None, openapi_url=None)
@@ -31,13 +33,6 @@ PASSWORD_HASHER = PasswordHasher()
 SESSION_COOKIE = "xingxv_session"
 SESSION_TTL = timedelta(seconds=max(300, int(os.getenv("XINGXV_SESSION_TTL_SECONDS", "86400"))))
 LOGIN_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_.@+-]{2,127}$")
-
-
-class ApiError(Exception):
-    def __init__(self, status_code: int, code: str, message: str):
-        self.status_code = status_code
-        self.code = code
-        self.message = message
 
 
 @dataclass(frozen=True)
@@ -314,9 +309,10 @@ def get_store() -> MemoryStore | PostgresStore:
         return _store
 
 
-def _error_response(request: Request, status: int, code: str, message: str, *, headers=None) -> JSONResponse:
+def _error_response(request: Request, status: int, code: str, message: str, *, headers=None, details=None) -> JSONResponse:
     resource = request.scope["path"].removeprefix("/api/v1/").split("/", 1)[0]
     stages = {"auth": "auth", "me": "auth", "spaces": "spaces", "places": "spaces", "model": "model", "health": "health"}
+    stages.update({"drafts": "draft", "plans": "plan", "operations": "operation"})
     return JSONResponse(
         status_code=status,
         headers=headers,
@@ -326,6 +322,7 @@ def _error_response(request: Request, status: int, code: str, message: str, *, h
             "stage": stages.get(resource, "request"),
             "retryable": status in {429, 503},
             "request_id": request.state.request_id,
+            **(details or {}),
         }},
     )
 
@@ -362,7 +359,7 @@ async def request_middleware(request: Request, call_next):
 
 @app.exception_handler(ApiError)
 async def api_error_handler(request: Request, exc: ApiError):
-    return _error_response(request, exc.status_code, exc.code, exc.message)
+    return _error_response(request, exc.status_code, exc.code, exc.message, details=exc.details)
 
 
 @app.exception_handler(HTTPException)
@@ -573,3 +570,69 @@ def model_config(session: SessionUser = Depends(current_session)) -> dict[str, o
         return ModelSettings.from_env().public_description()
     except (TypeError, ValueError) as exc:
         raise ApiError(500, "invalid_model_config", "模型配置无效") from exc
+
+
+def workflow(session: SessionUser = Depends(current_session)) -> Workflow:
+    store = get_store()
+    if not isinstance(store, PostgresStore):
+        raise ApiError(503, "storage_unavailable", "草稿服务暂不可用")
+    return Workflow(store, session)
+
+
+@app.post("/api/v1/drafts", status_code=201)
+def create_draft(payload: Create, flow: Workflow = Depends(workflow)):
+    return flow.mutate("draft.create", None, payload)
+
+
+@app.get("/api/v1/drafts/{draft_id}")
+def read_draft(draft_id: uuid.UUID, flow: Workflow = Depends(workflow)):
+    with flow.store.connect() as db:
+        return {"draft": latest(db, flow.uid, draft_id)}
+
+
+@app.patch("/api/v1/drafts/{draft_id}")
+def edit_draft(draft_id: uuid.UUID, payload: Edit, flow: Workflow = Depends(workflow)):
+    return flow.mutate("draft.edit", draft_id, payload)
+
+
+@app.post("/api/v1/drafts/{draft_id}/confirm-and-plan", status_code=202)
+def confirm_draft(draft_id: uuid.UUID, payload: Confirmation, flow: Workflow = Depends(workflow)):
+    return flow.confirm(draft_id, payload)
+
+
+@app.get("/api/v1/operations/{operation_id}")
+def read_operation(operation_id: uuid.UUID, flow: Workflow = Depends(workflow)):
+    with flow.write() as db:
+        return require(operation(db, flow.uid, operation_id))
+
+
+@app.post("/api/v1/operations/{operation_id}/cancel")
+def cancel_operation(operation_id: uuid.UUID, payload: Write, flow: Workflow = Depends(workflow)):
+    return flow.mutate("operation.cancel", operation_id, payload)
+
+
+@app.get("/api/v1/plans/{plan_id}/versions")
+def read_plan_versions(plan_id: uuid.UUID, flow: Workflow = Depends(workflow)):
+    with flow.store.connect() as db:
+        return versions(db, flow.uid, plan_id)
+
+
+@app.get("/api/v1/plans/{plan_id}/versions/{version}")
+def read_plan_version(plan_id: uuid.UUID, version: int, flow: Workflow = Depends(workflow)):
+    with flow.store.connect() as db:
+        return versions(db, flow.uid, plan_id, version)
+
+
+@app.post("/api/v1/plans/{plan_id}/progress", status_code=201)
+def plan_progress(plan_id: uuid.UUID, payload: Progress, flow: Workflow = Depends(workflow)):
+    return flow.mutate("plan.progress", plan_id, payload)
+
+
+@app.post("/api/v1/plans/{plan_id}/replan", status_code=202)
+def replan_plan(plan_id: uuid.UUID, payload: Replan, flow: Workflow = Depends(workflow)):
+    return flow.mutate("plan.replan", plan_id, payload)
+
+
+@app.post("/api/v1/plans/{plan_id}/cancel")
+def cancel_plan(plan_id: uuid.UUID, payload: Change, flow: Workflow = Depends(workflow)):
+    return flow.mutate("plan.cancel", plan_id, payload)
