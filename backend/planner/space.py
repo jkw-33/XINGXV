@@ -179,4 +179,3 @@ def polyline_length_mm(points: Sequence[Coordinate]) -> int:
     if len(points) < 2:
         return 0
     return round(sum(hypot(b.x - a.x, b.y - a.y) for a, b in zip(points, points[1:])))
-

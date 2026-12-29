@@ -30,19 +30,34 @@ services:
     volumes:
       - db_data:/var/lib/postgresql/data
       - db_admin:/admin:ro
-      - db_client:/client:ro
-      - ./backend/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "xingxv"]
       interval: 3s
       timeout: 3s
       retries: 30
 
-  api:
-    build: ./backend
+  migrate:
+    image: pgvector/pgvector:pg17
     depends_on:
       db:
         condition: service_healthy
+    volumes:
+      - db_admin:/admin:ro
+      - db_client:/client:ro
+      - ./backend/init.sql:/sql/init.sql:ro
+      - ./backend/migrations:/sql/migrations:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export PGPASSWORD="$$(cat /admin/password)"
+        test -s /client/password
+        exec psql -X -w -h db -U postgres -d xingxv -v ON_ERROR_STOP=1 -f /sql/init.sql
+
+  api:
+    build: ./backend
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     environment:
       SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY:-}
       SILICONFLOW_BASE_URL: ${SILICONFLOW_BASE_URL:-https://api.siliconflow.cn/v1}

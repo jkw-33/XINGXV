@@ -32,7 +32,7 @@ PostgreSQL 是持久化事实来源。pgvector 仅作候选召回。表名为逻
 
 首版迁移位于 [`backend/migrations/001_initial.sql`](../../backend/migrations/001_initial.sql)。它在一个事务中启用 `pgcrypto` 与 `vector`，创建 `schema_migrations` 和 M1/M4 所需表，并用 `ON CONFLICT DO NOTHING` 写入 `campus` 与默认向量配置。所有建表、索引和扩展语句可重复执行，`schema_migrations` 记录版本但不依赖它来跳过建表，因此空库、恢复中的库和重放同一文件都得到相同结构。
 
-`backend/init.sql` 是 Compose 空数据目录使用的自包含引导脚本。由于 Compose 只挂载这一个文件，它内嵌了同一首版迁移内容，并在事务前按需创建 `xingxv_api` 角色，在事务后授予表权限。Compose 的随机客户端密码仍只来自 `/client/password`，不会写入仓库。已有数据卷不会自动执行引导脚本，升级时应在目标库执行版本化迁移文件。
+Compose 在数据库就绪后用单次 migrate 服务运行[引导脚本](../../backend/init.sql)。脚本用会话锁串行执行迁移，按需创建 API 角色，从只读凭据卷读取随机密码并直接引用版本化 SQL。原始空间表只有 space_id 时补齐缺列，保留历史记录。迁移报错时停止，API 等待成功后才启动。运行角色只能读取校园与迁移版本，账户和会话表仅允许查询、插入和更新。后续业务表按需单独授权。
 
 手工迁移和重复迁移示例：
 
@@ -53,5 +53,4 @@ python -m pytest backend/tests/database -q
 
 - 应用层仍需在更新时维护 `updated_at`，数据库首版没有通用触发器。
 - 所有权通过包含 `user_id` 的复合外键和服务端查询完成，尚未启用 PostgreSQL RLS。任何新增私有表都必须补同样的复合约束和跨账户测试。
-- 首版只提供核心字段和状态检查，认证、会话撤销、操作状态机、版本指针并发更新以及删除后的最小审计保留策略仍由后续服务层实现。
-- `init.sql` 为保证 Compose 空库可用而镜像迁移正文，后续新增迁移时需同步更新引导脚本，避免两份文件漂移。
+- 首版只提供核心字段和状态检查，操作状态机、版本指针并发更新以及删除后的最小审计保留策略仍由后续服务层实现。

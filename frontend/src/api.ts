@@ -22,7 +22,8 @@ export class ApiError extends Error {
 async function parseError(response: Response): Promise<ApiError> {
   let shape: ApiErrorShape | undefined;
   try {
-    shape = (await response.json()) as ApiErrorShape;
+    const data = await response.json();
+    shape = data.error ?? data;
   } catch {
     shape = undefined;
   }
@@ -33,6 +34,7 @@ async function parseError(response: Response): Promise<ApiError> {
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");
+  if (init.method && init.method !== "GET") headers.set("X-XINGXV-Request", "1");
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   let response: Response;
@@ -45,7 +47,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       signal: init.signal ?? AbortSignal.timeout(8000),
     });
   } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
+    if (error instanceof DOMException && ["AbortError", "TimeoutError"].includes(error.name)) {
       throw new ApiError("请求超时或已取消，请稍后重试。", 408);
     }
     throw new ApiError("无法连接到本地 API，请检查服务是否启动。", 0);
@@ -58,14 +60,23 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
 export type HealthResponse = { status: string };
 export type ModelConfig = {
-  provider?: string;
-  model?: string;
-  embedding_dimensions?: number;
-  key_configured?: boolean;
-  [key: string]: unknown;
+  provider: string;
+  chat_model: string;
+  embedding_model: string;
+  embedding_dimensions: number;
+  configured: boolean;
 };
 
+export type Account = { user_id: string; login_name: string; created_at: string };
+type Session = { user: Account };
+
 export const api = {
+  me: () => apiFetch<Session>("/me"),
+  authenticate: (mode: "register" | "login", login_name: string, password: string) =>
+    apiFetch<Session>("/auth/" + mode, {
+      method: "POST", body: JSON.stringify({ login_name, password }),
+    }),
+  logout: () => apiFetch<void>("/auth/logout", { method: "POST" }),
   health: (signal?: AbortSignal) => apiFetch<HealthResponse>("/health", { signal }),
   modelConfig: (signal?: AbortSignal) => apiFetch<ModelConfig>("/model/config", { signal }),
 };

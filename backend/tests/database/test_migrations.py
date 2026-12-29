@@ -25,7 +25,7 @@ def db():
     with psycopg.connect(DATABASE_URL) as connection:
         connection.execute(MIGRATION.read_text(encoding="utf-8"))
         connection.execute(MIGRATION.read_text(encoding="utf-8"))
-        with connection.transaction():
+        with connection.transaction(force_rollback=True):
             yield connection
         # The fixture transaction rolls back test rows. The migration itself is
         # intentionally committed and therefore remains available to following tests.

@@ -29,6 +29,13 @@ CREATE TABLE IF NOT EXISTS spaces (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- The original bootstrap created only spaces(space_id). Preserve existing rows.
+ALTER TABLE spaces
+    ADD COLUMN IF NOT EXISTS name text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now(),
+    ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+UPDATE spaces SET name = 'Campus' WHERE space_id = 'campus' AND name = '';
+
 CREATE TABLE IF NOT EXISTS space_snapshots (
     snapshot_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     space_id text NOT NULL,
@@ -257,4 +264,3 @@ VALUES ('campus', 'Campus')
 ON CONFLICT (space_id) DO NOTHING;
 
 COMMIT;
-

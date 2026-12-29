@@ -66,7 +66,6 @@ class ModelSettings:
         return {
             "provider": "siliconflow",
             "configured": self.configured,
-            "base_url": self.base_url,
             "chat_model": self.chat_model,
             "embedding_model": self.embedding_model,
             "embedding_dimensions": self.embedding_dimensions,

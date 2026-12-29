@@ -288,5 +288,3 @@ def deterministic_plan(request: PlanRequest) -> PlanResult:
 
 
 plan = deterministic_plan
-
-
