@@ -1,23 +1,27 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import secrets
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import psycopg
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.exceptions import HTTPException
 
+from app.auth_guards import AuthRateLimiter, same_origin_write, secure_transport, source_address
 from model_gateway import ModelSettings
 
 app = FastAPI(title="XINGXV", docs_url=None, redoc_url=None, openapi_url=None)
@@ -82,58 +86,77 @@ class MemoryStore:
     def __init__(self) -> None:
         self.users: dict[str, User] = {}
         self.by_login: dict[str, str] = {}
-        self.sessions: dict[str, tuple[str, str, datetime, bool]] = {}
+        self.sessions: dict[str, tuple[str, bytes, datetime, bool]] = {}
         self.spaces = {"campus"}
+        self._lock = Lock()
 
-    def create_user(self, login_name: str, password_hash: str) -> User | None:
-        if login_name in self.by_login:
-            return None
-        user = User(str(uuid.uuid4()), login_name, password_hash, utc_now())
-        self.users[user.user_id] = user
-        self.by_login[login_name] = user.user_id
-        return user
+    def register(self, login_name: str, password_hash: str, token_digest: bytes) -> User | None:
+        with self._lock:
+            if login_name in self.by_login:
+                return None
+            user = User(str(uuid.uuid4()), login_name, password_hash, utc_now())
+            self._insert_session(user.user_id, token_digest)
+            self.users[user.user_id] = user
+            self.by_login[login_name] = user.user_id
+            return user
 
     def find_user(self, login_name: str) -> User | None:
-        user_id = self.by_login.get(login_name)
-        return self.users.get(user_id) if user_id else None
+        with self._lock:
+            user_id = self.by_login.get(login_name)
+            return self.users.get(user_id) if user_id else None
 
-    def get_user(self, user_id: str) -> User | None:
-        return self.users.get(user_id)
+    def _insert_session(self, user_id: str, token_digest: bytes) -> None:
+        self.sessions[str(uuid.uuid4())] = (user_id, token_digest, utc_now() + SESSION_TTL, False)
 
-    def update_user(self, user: User, *, login_name: str | None = None, password_hash: str | None = None) -> User | None:
-        new_login = login_name or user.login_name
-        if new_login != user.login_name and new_login in self.by_login:
+    def create_session(self, user: User, token_digest: bytes) -> bool:
+        with self._lock:
+            if self.users.get(user.user_id) != user:
+                return False
+            self._insert_session(user.user_id, token_digest)
+            return True
+
+    def session_user(self, token_digest: bytes) -> SessionUser | None:
+        with self._lock:
+            now = utc_now()
+            for sid, (uid, digest, expires, revoked) in self.sessions.items():
+                if digest == token_digest and not revoked and expires > now:
+                    return SessionUser(self.users[uid], sid)
             return None
-        updated = User(user.user_id, new_login, password_hash or user.password_hash, user.created_at)
-        self.users[user.user_id] = updated
-        if new_login != user.login_name:
+
+    def revoke_session(self, session: SessionUser) -> None:
+        with self._lock:
+            uid, digest, expires, _ = self.sessions[session.session_id]
+            self.sessions[session.session_id] = (uid, digest, expires, True)
+
+    def _active_user(self, session: SessionUser) -> User:
+        uid, _, expires, revoked = self.sessions[session.session_id]
+        user = self.users[uid]
+        if (
+            revoked or expires <= utc_now()
+            or uid != session.user.user_id
+            or user.password_hash != session.user.password_hash
+        ):
+            raise ApiError(401, "unauthenticated", "需要重新登录")
+        return user
+
+    def rename(self, session: SessionUser, login_name: str) -> User | None:
+        with self._lock:
+            user = self._active_user(session)
+            if login_name != user.login_name and login_name in self.by_login:
+                return None
+            updated = replace(user, login_name=login_name)
             del self.by_login[user.login_name]
-            self.by_login[new_login] = user.user_id
-        return updated
+            self.by_login[login_name] = user.user_id
+            self.users[user.user_id] = updated
+            return updated
 
-    def create_session(self, user_id: str, token_digest: str, expires_at: datetime) -> str:
-        session_id = str(uuid.uuid4())
-        self.sessions[session_id] = (user_id, token_digest, expires_at, False)
-        return session_id
-
-    def session_user(self, token_digest: str) -> SessionUser | None:
-        now = utc_now()
-        for session_id, (user_id, digest, expires_at, revoked) in self.sessions.items():
-            if digest == token_digest and not revoked and expires_at > now:
-                user = self.users.get(user_id)
-                if user:
-                    return SessionUser(user, session_id)
-        return None
-
-    def revoke_session(self, token_digest: str) -> None:
-        for sid, (uid, digest, expires, revoked) in list(self.sessions.items()):
-            if digest == token_digest:
-                self.sessions[sid] = (uid, digest, expires, True)
-
-    def revoke_user_sessions(self, user_id: str) -> None:
-        for sid, (uid, digest, expires, revoked) in list(self.sessions.items()):
-            if uid == user_id:
-                self.sessions[sid] = (uid, digest, expires, True)
+    def change_password(self, session: SessionUser, password_hash: str) -> None:
+        with self._lock:
+            user = self._active_user(session)
+            self.users[user.user_id] = replace(user, password_hash=password_hash)
+            for sid, (uid, digest, expires, revoked) in self.sessions.items():
+                if uid == user.user_id and not revoked:
+                    self.sessions[sid] = (uid, digest, expires, True)
 
     def list_spaces(self) -> list[str]:
         return sorted(self.spaces)
@@ -150,7 +173,7 @@ class PostgresStore:
             return psycopg.connect(self.database_url)
         password_file = Path("/client/password")
         if not password_file.exists():
-            raise RuntimeError("database credentials are unavailable")
+            raise OSError("database credentials are unavailable")
         return psycopg.connect(
             host=os.getenv("XINGXV_DB_HOST", "db"),
             dbname=os.getenv("XINGXV_DB_NAME", "xingxv"),
@@ -159,17 +182,17 @@ class PostgresStore:
             connect_timeout=2,
         )
 
-    def create_user(self, login_name: str, password_hash: str) -> User | None:
-        try:
-            with self.connect() as db:
-                row = db.execute(
-                    "INSERT INTO users (user_id, username, password_hash) VALUES (%s, %s, %s) "
-                    "ON CONFLICT DO NOTHING RETURNING user_id, username, password_hash, created_at",
-                    (uuid.uuid4(), login_name, password_hash),
-                ).fetchone()
-                return _row_user(row)
-        except psycopg.errors.UniqueViolation:
-            return None
+    def register(self, login_name: str, password_hash: str, token_digest: bytes) -> User | None:
+        with self.connect() as db:
+            row = db.execute(
+                "INSERT INTO users (user_id, username, password_hash) VALUES (%s, %s, %s) "
+                "ON CONFLICT DO NOTHING RETURNING user_id, username, password_hash, created_at",
+                (uuid.uuid4(), login_name, password_hash),
+            ).fetchone()
+            user = _row_user(row)
+            if user:
+                self._insert_session(db, user.user_id, token_digest)
+            return user
 
     def find_user(self, login_name: str) -> User | None:
         with self.connect() as db:
@@ -178,35 +201,69 @@ class PostgresStore:
                 (login_name,),
             ).fetchone())
 
-    def get_user(self, user_id: str) -> User | None:
-        with self.connect() as db:
-            return _row_user(db.execute(
-                "SELECT user_id, username, password_hash, created_at FROM users WHERE user_id = %s",
-                (user_id,),
-            ).fetchone())
+    @staticmethod
+    def _insert_session(db: psycopg.Connection[Any], user_id: str, token_digest: bytes) -> None:
+        db.execute(
+            "INSERT INTO sessions (session_id, user_id, token_digest, expires_at) "
+            "VALUES (%s, %s, %s, CURRENT_TIMESTAMP + %s)",
+            (uuid.uuid4(), user_id, token_digest, SESSION_TTL),
+        )
 
-    def update_user(self, user: User, *, login_name: str | None = None, password_hash: str | None = None) -> User | None:
+    def create_session(self, user: User, token_digest: bytes) -> bool:
+        # Argon2 runs outside the transaction. Serialize session issuance with password
+        # changes and recheck both credentials after acquiring the account lock.
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT 1 FROM users WHERE user_id = %s AND username = %s AND password_hash = %s FOR UPDATE",
+                (user.user_id, user.login_name, user.password_hash),
+            ).fetchone()
+            if not row:
+                return False
+            self._insert_session(db, user.user_id, token_digest)
+            return True
+
+    @staticmethod
+    def _lock_session(db: psycopg.Connection[Any], session: SessionUser) -> None:
+        # Always lock the account before its sessions. A concurrent logout may
+        # have committed while the caller was verifying the old password.
+        user = session.user
+        current = db.execute(
+            "SELECT 1 FROM users WHERE user_id = %s AND password_hash = %s FOR UPDATE",
+            (user.user_id, user.password_hash),
+        ).fetchone()
+        if not current or not db.execute(
+            "SELECT 1 FROM sessions WHERE session_id = %s AND user_id = %s "
+            "AND revoked_at IS NULL AND expires_at > clock_timestamp() FOR UPDATE",
+            (session.session_id, user.user_id),
+        ).fetchone():
+            raise ApiError(401, "unauthenticated", "需要重新登录")
+
+    def rename(self, session: SessionUser, login_name: str) -> User | None:
         try:
             with self.connect() as db:
+                self._lock_session(db, session)
                 row = db.execute(
-                    "UPDATE users SET username = COALESCE(%s, username), password_hash = COALESCE(%s, password_hash) "
+                    "UPDATE users SET username = %s, updated_at = CURRENT_TIMESTAMP "
                     "WHERE user_id = %s RETURNING user_id, username, password_hash, created_at",
-                    (login_name, password_hash, user.user_id),
+                    (login_name, session.user.user_id),
                 ).fetchone()
                 return _row_user(row)
         except psycopg.errors.UniqueViolation:
             return None
 
-    def create_session(self, user_id: str, token_digest: str, expires_at: datetime) -> str:
-        session_id = str(uuid.uuid4())
+    def change_password(self, session: SessionUser, password_hash: str) -> None:
         with self.connect() as db:
+            self._lock_session(db, session)
             db.execute(
-                "INSERT INTO sessions (session_id, user_id, token_digest, expires_at) VALUES (%s, %s, %s, %s)",
-                (session_id, user_id, token_digest, expires_at),
+                "UPDATE users SET password_hash = %s, updated_at = CURRENT_TIMESTAMP WHERE user_id = %s",
+                (password_hash, session.user.user_id),
             )
-        return session_id
+            db.execute(
+                "UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = %s AND revoked_at IS NULL",
+                (session.user.user_id,),
+            )
 
-    def session_user(self, token_digest: str) -> SessionUser | None:
+    def session_user(self, token_digest: bytes) -> SessionUser | None:
         with self.connect() as db:
             row = db.execute(
                 "SELECT s.session_id, u.user_id, u.username, u.password_hash, u.created_at "
@@ -218,13 +275,13 @@ class PostgresStore:
             return None
         return SessionUser(_row_user(row[1:]), str(row[0]))
 
-    def revoke_session(self, token_digest: str) -> None:
+    def revoke_session(self, session: SessionUser) -> None:
         with self.connect() as db:
-            db.execute("UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE token_digest = %s", (token_digest,))
-
-    def revoke_user_sessions(self, user_id: str) -> None:
-        with self.connect() as db:
-            db.execute("UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = %s AND revoked_at IS NULL", (user_id,))
+            db.execute(
+                "UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP "
+                "WHERE session_id = %s AND user_id = %s AND revoked_at IS NULL",
+                (session.session_id, session.user.user_id),
+            )
 
     def list_spaces(self) -> list[str]:
         with self.connect() as db:
@@ -238,46 +295,88 @@ def _row_user(row: Any) -> User | None:
 
 
 _store: MemoryStore | PostgresStore | None = None
+_store_lock = Lock()
+_auth_limiter = AuthRateLimiter()
 
 
 def get_store() -> MemoryStore | PostgresStore:
     global _store
-    if _store is None:
-        backend = os.getenv("XINGXV_AUTH_STORE", "").casefold()
-        if backend == "memory" or (backend == "" and not Path("/client/password").exists() and not os.getenv("XINGXV_DATABASE_URL")):
-            _store = MemoryStore()
-        else:
-            _store = PostgresStore()
-    return _store
+    with _store_lock:
+        if _store is None:
+            backend = os.getenv("XINGXV_AUTH_STORE", "").casefold()
+            if backend == "memory":
+                _store = MemoryStore()
+            elif backend in {"", "postgres", "postgresql"}:
+                _store = PostgresStore()
+            else:
+                raise ApiError(503, "storage_unavailable", "账户存储配置无效")
+        return _store
 
 
-def _error_payload(request: Request, code: str, message: str) -> dict[str, dict[str, str]]:
-    return {"error": {"code": code, "message": message, "request_id": request.state.request_id}}
+def _error_response(request: Request, status: int, code: str, message: str, *, headers=None) -> JSONResponse:
+    resource = request.scope["path"].removeprefix("/api/v1/").split("/", 1)[0]
+    stages = {"auth": "auth", "me": "auth", "spaces": "spaces", "model": "model", "health": "health"}
+    return JSONResponse(
+        status_code=status,
+        headers=headers,
+        content={"error": {
+            "code": code,
+            "message": message,
+            "stage": stages.get(resource, "request"),
+            "retryable": status in {429, 503},
+            "request_id": request.state.request_id,
+        }},
+    )
 
 
 @app.middleware("http")
-async def request_id_middleware(request: Request, call_next):
-    request_id = request.headers.get("X-Request-ID", "").strip() or str(uuid.uuid4())
-    request.state.request_id = request_id[:128]
-    response = await call_next(request)
+async def request_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID", "").strip()
+    if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", request_id):
+        request_id = str(uuid.uuid4())
+    request.state.request_id = request_id
+    path = request.scope["path"]
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and not same_origin_write(request):
+        response = _error_response(request, 403, "csrf_failed", "请求来源校验失败")
+    elif (
+        request.method == "POST"
+        and path in {"/api/v1/auth/register", "/api/v1/auth/login"}
+        and (wait := _auth_limiter.retry_after(source_address(request), path))
+    ):
+        response = _error_response(
+            request, 429, "rate_limited", "请求过于频繁，请稍后重试", headers={"Retry-After": str(wait)}
+        )
+    else:
+        try:
+            response = await call_next(request)
+        except (OSError, psycopg.Error):
+            response = _error_response(request, 503, "storage_unavailable", "账户服务暂不可用")
+        except Exception as exc:
+            logging.getLogger(__name__).error("request_id=%s exception=%s", request_id, type(exc).__name__)
+            response = _error_response(request, 500, "internal_error", "服务内部错误")
     response.headers["X-Request-ID"] = request.state.request_id
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
 @app.exception_handler(ApiError)
 async def api_error_handler(request: Request, exc: ApiError):
-    return JSONResponse(status_code=exc.status_code, content=_error_payload(request, exc.code, exc.message))
+    return _error_response(request, exc.status_code, exc.code, exc.message)
 
 
 @app.exception_handler(HTTPException)
 async def http_error_handler(request: Request, exc: HTTPException):
-    detail = exc.detail if isinstance(exc.detail, str) else "request_failed"
-    return JSONResponse(status_code=exc.status_code, content=_error_payload(request, detail, detail))
+    code, message = {
+        400: ("invalid_request", "请求参数无效"),
+        404: ("not_found", "资源不存在"),
+        405: ("method_not_allowed", "请求方法不受支持"),
+    }.get(exc.status_code, ("request_failed", "请求失败"))
+    return _error_response(request, exc.status_code, code, message, headers=exc.headers)
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(request: Request, exc: RequestValidationError):
-    return JSONResponse(status_code=422, content=_error_payload(request, "invalid_request", "请求参数无效"))
+    return _error_response(request, 422, "invalid_request", "请求参数无效")
 
 
 class Credentials(BaseModel):
@@ -315,77 +414,59 @@ class MePatch(BaseModel):
         return normalized
 
 
-def _set_session_cookie(response: Response, token: str) -> None:
-    secure = os.getenv("XINGXV_COOKIE_SECURE", "").casefold() in {"1", "true", "yes"}
+def _set_session_cookie(request: Request, response: Response, token: str) -> None:
     response.set_cookie(
         SESSION_COOKIE,
         token,
         httponly=True,
-        secure=secure,
+        secure=secure_transport(request),
         samesite="lax",
         max_age=int(SESSION_TTL.total_seconds()),
         path="/",
     )
 
 
-def _clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=os.getenv("XINGXV_COOKIE_SECURE", "").casefold() in {"1", "true", "yes"}, samesite="lax", path="/")
-
-
-def _new_session(store: MemoryStore | PostgresStore, user: User) -> str:
-    token = secrets.token_urlsafe(32)
-    store.create_session(user.user_id, digest_token(token), utc_now() + SESSION_TTL)
-    return token
+def _clear_session_cookie(request: Request, response: Response) -> None:
+    response.delete_cookie(SESSION_COOKIE, httponly=True, secure=secure_transport(request), samesite="lax", path="/")
 
 
 def current_session(request: Request) -> SessionUser:
     token = request.cookies.get(SESSION_COOKIE)
-    if not token:
-        raise ApiError(401, "unauthenticated", "需要登录")
-    try:
-        session = get_store().session_user(digest_token(token))
-    except (OSError, psycopg.Error, RuntimeError) as exc:
-        raise ApiError(503, "storage_unavailable", "账户服务暂不可用") from exc
+    session = get_store().session_user(digest_token(token)) if token else None
     if session is None:
         raise ApiError(401, "unauthenticated", "需要登录")
     return session
 
 
 @app.post("/api/v1/auth/register", status_code=201)
-def register(payload: Credentials, response: Response) -> dict[str, Any]:
-    store = get_store()
-    try:
-        user = store.create_user(payload.login_name, PASSWORD_HASHER.hash(payload.password))
-    except (OSError, psycopg.Error, RuntimeError) as exc:
-        raise ApiError(503, "storage_unavailable", "账户服务暂不可用") from exc
+def register(payload: Credentials, request: Request, response: Response) -> dict[str, Any]:
+    token = secrets.token_urlsafe(32)
+    user = get_store().register(payload.login_name, PASSWORD_HASHER.hash(payload.password), digest_token(token))
     if user is None:
         raise ApiError(409, "registration_unavailable", "无法完成注册")
-    _set_session_cookie(response, _new_session(store, user))
+    _set_session_cookie(request, response, token)
     return {"user": safe_user(user)}
 
 
 @app.post("/api/v1/auth/login")
-def login(payload: Credentials, response: Response) -> dict[str, Any]:
-    try:
-        user = get_store().find_user(payload.login_name)
-    except (OSError, psycopg.Error, RuntimeError) as exc:
-        raise ApiError(503, "storage_unavailable", "账户服务暂不可用") from exc
-    if user is None or not password_matches(user.password_hash, payload.password):
+def login(payload: Credentials, request: Request, response: Response) -> dict[str, Any]:
+    store = get_store()
+    user = store.find_user(payload.login_name)
+    token = secrets.token_urlsafe(32)
+    if (
+        user is None
+        or not password_matches(user.password_hash, payload.password)
+        or not store.create_session(user, digest_token(token))
+    ):
         raise ApiError(401, "invalid_credentials", "登录名或密码错误")
-    _set_session_cookie(response, _new_session(get_store(), user))
+    _set_session_cookie(request, response, token)
     return {"user": safe_user(user)}
 
 
 @app.post("/api/v1/auth/logout", status_code=204)
-def logout(request: Request, response: Response) -> None:
-    token = request.cookies.get(SESSION_COOKIE)
-    if token:
-        try:
-            get_store().revoke_session(digest_token(token))
-        except (OSError, psycopg.Error, RuntimeError) as exc:
-            raise ApiError(503, "storage_unavailable", "账户服务暂不可用") from exc
-    _clear_session_cookie(response)
-    return None
+def logout(request: Request, response: Response, session: SessionUser = Depends(current_session)) -> None:
+    get_store().revoke_session(session)
+    _clear_session_cookie(request, response)
 
 
 @app.get("/api/v1/me")
@@ -397,34 +478,22 @@ def me(session: SessionUser = Depends(current_session)) -> dict[str, Any]:
 def patch_me(payload: MePatch, session: SessionUser = Depends(current_session)) -> dict[str, Any]:
     if payload.login_name is None:
         return {"user": safe_user(session.user)}
-    try:
-        user = get_store().update_user(session.user, login_name=payload.login_name)
-    except (OSError, psycopg.Error, RuntimeError) as exc:
-        raise ApiError(503, "storage_unavailable", "账户服务暂不可用") from exc
+    user = get_store().rename(session, payload.login_name)
     if user is None:
         raise ApiError(409, "profile_update_unavailable", "无法更新账户资料")
     return {"user": safe_user(user)}
 
 
 @app.post("/api/v1/me/password", status_code=204)
-def change_password(payload: PasswordChange, response: Response, session: SessionUser = Depends(current_session)) -> None:
+def change_password(
+    payload: PasswordChange, request: Request, response: Response, session: SessionUser = Depends(current_session)
+) -> None:
     if not password_matches(session.user.password_hash, payload.old_password):
         raise ApiError(400, "current_password_incorrect", "当前密码错误")
     if payload.old_password == payload.new_password:
         raise ApiError(400, "password_unchanged", "新密码必须不同")
-    password_hash = PASSWORD_HASHER.hash(payload.new_password)
-    try:
-        store = get_store()
-        user = store.update_user(session.user, password_hash=password_hash)
-        if user is None:
-            raise ApiError(404, "account_not_found", "账户不存在")
-        store.revoke_user_sessions(user.user_id)
-    except ApiError:
-        raise
-    except (OSError, psycopg.Error, RuntimeError) as exc:
-        raise ApiError(503, "storage_unavailable", "账户服务暂不可用") from exc
-    _clear_session_cookie(response)
-    return None
+    get_store().change_password(session, PASSWORD_HASHER.hash(payload.new_password))
+    _clear_session_cookie(request, response)
 
 
 @app.get("/api/v1/spaces")
@@ -463,14 +532,14 @@ def health() -> dict[str, str]:
     except (OSError, psycopg.Error, RuntimeError):
         ready = None
     if not ready:
-        raise HTTPException(status_code=503, detail="not_ready")
+        raise ApiError(503, "not_ready", "服务尚未就绪")
     return {"status": "ok"}
 
 
 @app.get("/api/v1/model/config")
-def model_config() -> dict[str, object]:
+def model_config(session: SessionUser = Depends(current_session)) -> dict[str, object]:
     """Expose safe model metadata so the UI can explain model availability."""
     try:
         return ModelSettings.from_env().public_description()
     except (TypeError, ValueError) as exc:
-        raise HTTPException(status_code=500, detail="invalid_model_config") from exc
+        raise ApiError(500, "invalid_model_config", "模型配置无效") from exc
