@@ -13,6 +13,8 @@ ROOT = Path(__file__).parents[3]
 sys.path.insert(0, str(ROOT / "backend"))
 import main
 from app import campus
+from app.intent import _sanitize_model
+from model_gateway import ModelResponseError
 
 URL = os.getenv("DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="requires disposable DATABASE_URL")
@@ -66,3 +68,39 @@ def test_intent_draft_version_and_account_isolation(client):
     ok = client.post("/api/v1/intent", json={"message": "去主教学楼", "draft_id": draft["draft_id"],
                                              "draft_version": 1})
     assert ok.status_code == 200 and ok.json()["draft"]["version"] == 1
+
+
+def test_model_mode_is_explicit_and_uses_reviewable_mock(client, monkeypatch):
+    calls = []
+
+    def fake(message, locations, draft):
+        calls.append((message, len(locations), draft))
+        return {"intent": {"name": "clarify", "mode": "model", "confidence": "medium"},
+                "entities": [], "proposals": [], "evidence": [{"source": "model"}],
+                "missing_fields": ["location"], "requires_confirmation": False}
+
+    monkeypatch.setattr(main, "model_propose", fake)
+    response = client.post("/api/v1/intent", json={"message": "帮我安排午饭", "use_model": True})
+    assert response.status_code == 200
+    assert response.json()["intent"]["mode"] == "model"
+    assert calls and calls[0][1] == 17 and calls[0][2] is None
+
+
+def test_model_mode_requires_key_when_not_configured(client):
+    response = client.post("/api/v1/intent", json={"message": "午饭", "use_model": True})
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "model_not_configured"
+
+
+def test_model_mode_maps_provider_failure_and_rejects_unknown_locations(client, monkeypatch):
+    def unavailable(*args, **kwargs):
+        raise ModelResponseError("private provider detail")
+
+    monkeypatch.setattr(main, "model_propose", unavailable)
+    response = client.post("/api/v1/intent", json={"message": "午饭", "use_model": True})
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "model_unavailable"
+    with pytest.raises(ModelResponseError):
+        _sanitize_model({"intent": {"name": "clarify"}, "entities": [{"candidates": [{"location_id": "nope"}]}],
+                        "proposals": [], "evidence": [], "missing_fields": [], "requires_confirmation": False},
+                       [{"location_id": "north-gate", "name": "北门", "aliases": []}])
