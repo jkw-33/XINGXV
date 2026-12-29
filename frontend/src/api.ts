@@ -37,6 +37,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (init.method && init.method !== "GET") headers.set("X-XINGXV-Request", "1");
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
+  const modelRequest = path === "/intent" || path === "/memories/search" || path.endsWith("/embed");
   let response: Response;
   try {
     response = await fetch(`/api/v1${path}`, {
@@ -44,7 +45,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
       headers,
       credentials: "same-origin",
       cache: "no-store",
-      signal: init.signal ?? AbortSignal.timeout(8000),
+      signal: init.signal ?? AbortSignal.timeout(modelRequest ? 80000 : 8000),
     });
   } catch (error) {
     if (error instanceof DOMException && ["AbortError", "TimeoutError"].includes(error.name)) {

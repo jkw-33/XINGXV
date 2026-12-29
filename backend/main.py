@@ -25,8 +25,8 @@ from starlette.exceptions import HTTPException
 from app.auth_guards import AuthRateLimiter, same_origin_write, secure_transport, source_address
 from app.campus import read_snapshot
 from app.intent import IntentRequest, model_error, model_propose, propose, resolve_draft
-from app.manual import ApiError, Change, Confirmation, Create, Edit, Progress, Replan, Write
-from app.memory import (CandidateDecision, EmbeddingRequest, MemoryInput,
+from app.manual import ApiError, Change, Confirmation, Create, Edit, Progress, Replan, Write, snapshot as load_intent_snapshot
+from app.memory import (CandidateDecision, EmbeddingRequest, MemoryInput, MemorySearch,
                         _memory_action, claim_embedding, create_candidate, decide_candidate,
                         fail_embedding, finish_embedding, list_candidates, list_memories,
                         search_memories, _vector_literal)
@@ -318,7 +318,7 @@ def get_store() -> MemoryStore | PostgresStore:
 def _error_response(request: Request, status: int, code: str, message: str, *, headers=None, details=None) -> JSONResponse:
     resource = request.scope["path"].removeprefix("/api/v1/").split("/", 1)[0]
     stages = {"auth": "auth", "me": "auth", "spaces": "spaces", "places": "spaces", "model": "model", "health": "health"}
-    stages.update({"drafts": "draft", "plans": "plan", "operations": "operation"})
+    stages.update({"intent": "intent", "memories": "memory", "memory-candidates": "memory", "drafts": "draft", "plans": "plan", "operations": "operation"})
     return JSONResponse(
         status_code=status,
         headers=headers,
@@ -598,14 +598,18 @@ def intent(payload: IntentRequest, flow: Workflow = Depends(workflow)) -> dict[s
         if payload.draft_id is not None:
             draft = resolve_draft(db, flow.uid, payload.draft_id, payload.draft_version)
             snapshot_id = uuid.UUID(str(draft["snapshot_id"]))
-        data = read_snapshot(db, "campus", snapshot_id)
-        if data is None:
-            raise ApiError(404, "snapshot_not_found", "空间或已发布快照不存在")
+        data = load_intent_snapshot(db, "campus", snapshot_id)
     if payload.use_model:
         try:
             result = model_propose(payload.message, data["locations"], draft)
         except ModelGatewayError as exc:
             raise model_error(exc) from exc
+        except ValueError as exc:
+            raise ApiError(503, "invalid_model_config", "模型配置无效") from exc
+        # The network call must never keep a transaction open or authorize stale data.
+        with flow.write() as db:
+            if draft:
+                resolve_draft(db, flow.uid, payload.draft_id, draft["version"])
     else:
         result = propose(payload.message, data["locations"], draft)
     return {**result, "conversation_id": str(payload.conversation_id) if payload.conversation_id else None,
@@ -625,28 +629,38 @@ def read_memories(status: str = "active", flow: Workflow = Depends(workflow)):
 
 
 @app.get("/api/v1/memories/search")
-def search_memory_records(query: str = "", status: str = "active", space_id: str | None = None,
-                          entity_key: str | None = None, semantic: bool = False,
-                          limit: int = 20, flow: Workflow = Depends(workflow)):
-    vector = None
+def search_memory_records(request: Request, query: str = "", status: str = "active",
+                          space_id: str | None = None, entity_key: str | None = None,
+                          semantic: bool = False, limit: int = 20, flow: Workflow = Depends(workflow)):
+    if status != "active" or len(query) > 500 or "\x00" in query:
+        raise ApiError(422, "invalid_request", "仅支持搜索有效记忆，查询最多 500 字")
+    # Compatibility for existing clients. Never initiate a paid request via a browser link.
+    if semantic and not same_origin_write(request):
+        raise ApiError(403, "csrf_failed", "语义查询需同源请求")
+    return search_private(MemorySearch(query=query, space_id=space_id, entity_key=entity_key,
+                                       semantic=semantic, limit=max(1, min(limit, 50))), flow)
+
+
+@app.post("/api/v1/memories/search")
+def search_private(payload: MemorySearch, flow: Workflow = Depends(workflow)):
+    literal = settings = None
     vector_status = "disabled"
-    if semantic:
+    if payload.semantic and payload.query.strip():
         try:
             gateway = SiliconFlowGateway()
             if not gateway.configured:
                 vector_status = "not_configured"
+            elif gateway.settings.embedding_dimensions != 4096:
+                vector_status = "unavailable"
             else:
-                vector = gateway.embed([query or "memory"])[0]
-                _vector_literal(vector)
+                literal = _vector_literal(gateway.embed([payload.query.strip()])[0])
+                settings = gateway.settings
                 vector_status = "available"
-        except Exception as exc:
-            logging.getLogger(__name__).warning("memory embedding search failed=%s", type(exc).__name__)
+        except (ModelGatewayError, ValueError, IndexError, TypeError):
             vector_status = "unavailable"
-    with flow.store.connect() as db:
-        result = search_memories(db, flow.uid, query, status=status, space_id=space_id,
-                                 entity_key=entity_key, vector=vector, limit=limit)
-    result["vector_search"] = vector_status if semantic else result["vector_search"]
-    return result
+    with flow.write() as db:
+        items = search_memories(db, flow.uid, payload, literal, settings)
+    return {"items": items, "vector_search": vector_status}
 
 
 @app.get("/api/v1/memory-candidates")
@@ -700,22 +714,26 @@ def embed_memory(memory_id: uuid.UUID, payload: EmbeddingRequest, flow: Workflow
         content_version = row[6]
     try:
         gateway = SiliconFlowGateway()
-        vectors = gateway.embed([json.dumps(source, ensure_ascii=False, sort_keys=True)])
-        vector = vectors[0]
-        settings = gateway.settings
-    except Exception as exc:
+        if gateway.settings.embedding_dimensions != 4096:
+            raise ApiError(503, "embedding_config_invalid", "向量维度必须为 4096")
+        vector = gateway.embed([json.dumps(source, ensure_ascii=False, sort_keys=True)])[0]
+        try:
+            _vector_literal(vector)
+        except ModelGatewayError as exc:
+            raise ApiError(503, "embedding_invalid", "向量响应维度或数值无效") from exc
         with flow.write() as db:
-            fail_embedding(db, flow.uid, payload.operation_id, "embedding_unavailable")
-        if isinstance(exc, ModelNotConfigured):
-            raise ApiError(503, "model_not_configured", "尚未配置向量模型") from exc
-        raise ApiError(503, "embedding_unavailable", "向量服务暂不可用") from exc
-    try:
-        with flow.write() as db:
-            return finish_embedding(db, flow.uid, memory_id, payload.operation_id, content_version, vector, settings)
-    except ModelGatewayError as exc:
-        with flow.write() as db:
-            fail_embedding(db, flow.uid, payload.operation_id, "embedding_invalid")
-        raise ApiError(503, "embedding_invalid", "向量响应维度或数值无效") from exc
+            return finish_embedding(db, flow.uid, memory_id, payload.operation_id,
+                                    content_version, vector, gateway.settings)
+    except ModelNotConfigured:
+        error = ApiError(503, "model_not_configured", "尚未配置向量模型")
+    except (ModelGatewayError, ValueError, IndexError, TypeError):
+        error = ApiError(503, "embedding_unavailable", "向量服务暂不可用")
+    except ApiError as exc:
+        error = exc
+    # Commit failure separately, even if a logout invalidated the original session.
+    with flow.store.connect() as db:
+        fail_embedding(db, flow.uid, payload.operation_id, error.code)
+    raise error
 
 
 @app.delete("/api/v1/memories/{memory_id}")

@@ -37,4 +37,5 @@ GRANT SELECT, INSERT, UPDATE ON users, sessions TO xingxv_api;
 COMMIT;
 \ir migrations/003_m4_versions.sql
 \ir migrations/004_m6_memory_candidates.sql
+\ir migrations/005_memory_privacy.sql
 SELECT pg_advisory_unlock(76041410);

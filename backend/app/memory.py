@@ -1,31 +1,25 @@
-"""Account-scoped structured memory candidates and confirmations.
-
-Vector generation is intentionally outside this first M6 slice.  Candidates
-carry their structured source so a user can inspect and confirm them before a
-memory becomes active.
-"""
+"""Account-scoped memory candidates, decisions and optional semantic search."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import math
 from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from app.manual import ApiError
-from model_gateway import ModelGatewayError, ModelNotConfigured, SiliconFlowGateway
+from model_gateway import ModelGatewayError
 
 
 class MemoryInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     operation_id: UUID
-    space_id: str | None = "campus"
+    space_id: str | None = Field(default="campus", min_length=1, max_length=100)
     entity_key: str = Field(min_length=1, max_length=200)
     memory_type: str = Field(min_length=1, max_length=100)
     scope: dict[str, Any] = Field(default_factory=dict)
@@ -37,6 +31,19 @@ class CandidateDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     operation_id: UUID
+    expected_version: int | None = Field(default=None, strict=True, ge=1)
+    content_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    replace_memory_id: UUID | None = None
+
+
+class MemorySearch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(default="", max_length=500, pattern=r"^[^\x00]*$")
+    semantic: StrictBool = False
+    space_id: str | None = None
+    entity_key: str | None = None
+    limit: int = Field(default=20, ge=1, le=50)
 
 
 class EmbeddingRequest(BaseModel):
@@ -89,16 +96,21 @@ def list_memories(db, user_id: str, status: str = "active") -> dict[str, Any]:
         "SELECT memory_id,space_id,entity_key,memory_type,scope,value,content_version,status,"
         "applicable_from,applicable_to,created_at,updated_at FROM memories "
         "WHERE user_id=%s" + where + " ORDER BY updated_at DESC, memory_id", params).fetchall()
-    return {"items": [_memory(row) for row in rows], "vector_search": "not_configured"}
+    return {"items": [_memory(row) for row in rows], "vector_search": "disabled"}
 
 
-def _memory_text(row) -> str:
-    return _json({"entity_key": row[2], "memory_type": row[3], "scope": row[4], "value": row[5]})
+def generation_config(settings):
+    endpoint = getattr(settings, "base_url", "").rstrip("/")
+    return {"endpoint_sha256": hashlib.sha256(endpoint.encode()).hexdigest(),
+            "format": "structured-v1"}
 
 
 def _vector_literal(vector: list[float]) -> str:
-    if len(vector) != 4096 or any(not math.isfinite(value) for value in vector):
-        raise ModelGatewayError("embedding dimensions are invalid")
+    # pgvector stores float32 and cosine is undefined for a zero vector.
+    if (not isinstance(vector, list) or len(vector) != 4096
+            or any(type(v) not in (int, float) or not -1e15 <= v <= 1e15 for v in vector)
+            or max(map(abs, vector)) < 1e-15):
+        raise ModelGatewayError("invalid or zero embedding")
     return "[" + ",".join(format(float(value), ".12g") for value in vector) + "]"
 
 
@@ -127,6 +139,10 @@ def finish_embedding(db, user_id: str, memory_id: UUID, operation_id: UUID,
     if settings.embedding_dimensions != 4096:
         raise ModelGatewayError("embedding dimensions must be 4096")
     literal = _vector_literal(vector)
+    from app.workflow import operation
+    op = operation(db, user_id, operation_id)
+    if not op or op["status"] != "running":
+        raise ApiError(409, "operation_terminal", "向量任务已终止")
     current = _memory_row(db, user_id, memory_id)
     if not current or current[6] != content_version or current[7] != "active":
         raise ApiError(409, "memory_changed", "记忆已变化，请重新生成向量")
@@ -135,8 +151,8 @@ def finish_embedding(db, user_id: str, memory_id: UUID, operation_id: UUID,
         "dimensions,embedding,generation_config) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::vector,%s) "
         "ON CONFLICT (memory_id,content_version,provider,model,model_version,dimensions) DO UPDATE "
         "SET embedding=EXCLUDED.embedding,generation_config=EXCLUDED.generation_config",
-        (memory_id, user_id, content_version, "siliconflow", settings.embedding_model, "",
-         settings.embedding_dimensions, literal, Jsonb({"source": "explicit"})),
+        (memory_id, user_id, content_version, "siliconflow", settings.embedding_model, getattr(settings, "embedding_version", ""),
+         settings.embedding_dimensions, literal, Jsonb(generation_config(settings))),
     )
     result = {"memory_id": str(memory_id), "content_version": content_version,
               "provider": "siliconflow", "model": settings.embedding_model,
@@ -150,44 +166,31 @@ def fail_embedding(db, user_id: str, operation_id: UUID, code: str) -> None:
                (Jsonb({"code": code, "retryable": True}), user_id, operation_id))
 
 
-def search_memories(db, user_id: str, query: str, *, status: str = "active",
-                    space_id: str | None = None, entity_key: str | None = None,
-                    vector: list[float] | None = None, limit: int = 20) -> dict[str, Any]:
-    if status not in {"active", "inactive", "deleted", "all"}:
-        raise ApiError(422, "invalid_memory_status", "记忆状态无效")
-    limit = max(1, min(limit, 50))
-    conditions = ["m.user_id=%s"]
-    params: list[Any] = [user_id]
-    if status != "all":
-        conditions.append("m.status=%s")
-        params.append(status)
-    if space_id is not None:
-        conditions.append("m.space_id=%s")
-        params.append(space_id)
-    if entity_key is not None:
-        conditions.append("m.entity_key=%s")
-        params.append(entity_key)
-    if query.strip():
-        conditions.append("lower(m.entity_key || ' ' || m.memory_type || ' ' || m.scope::text || ' ' || m.value::text) LIKE %s")
-        params.append("%" + query.strip().casefold() + "%")
-    if vector is None:
-        rows = db.execute(
-            "SELECT m.memory_id,m.space_id,m.entity_key,m.memory_type,m.scope,m.value,m.content_version,"
-            "m.status,m.applicable_from,m.applicable_to,m.created_at,m.updated_at,NULL::double precision "
-            "FROM memories m WHERE " + " AND ".join(conditions) +
-            " ORDER BY m.updated_at DESC,m.memory_id LIMIT %s", (*params, limit)).fetchall()
-        return {"items": [{**_memory(row[:12]), "similarity": None} for row in rows], "vector_search": "disabled"}
-    literal = _vector_literal(vector)
+def search_memories(db, user_id: str, request: MemorySearch, literal=None, settings=None):
+    # Include semantic-only matches. The unique version/config key prevents duplicates.
     rows = db.execute(
-        "SELECT m.memory_id,m.space_id,m.entity_key,m.memory_type,m.scope,m.value,m.content_version,"
-        "m.status,m.applicable_from,m.applicable_to,m.created_at,m.updated_at,"
-        "COALESCE(1-(e.embedding <=> %s::vector),0)::double precision AS similarity "
-        "FROM memories m LEFT JOIN LATERAL (SELECT embedding FROM memory_embeddings "
-        "WHERE user_id=m.user_id AND memory_id=m.memory_id AND content_version=m.content_version "
-        "ORDER BY created_at DESC LIMIT 1) e ON true WHERE " + " AND ".join(conditions) +
-        " ORDER BY similarity DESC,m.updated_at DESC,m.memory_id LIMIT %s",
-        (literal, *params, limit)).fetchall()
-    return {"items": [{**_memory(row[:12]), "similarity": row[12]} for row in rows], "vector_search": "available"}
+        """WITH hits AS (
+            SELECT m.memory_id,m.space_id,m.entity_key,m.memory_type,m.scope,m.value,
+                   m.content_version,m.status,m.applicable_from,m.applicable_to,m.created_at,m.updated_at,
+                   1 - (e.embedding <=> %s::vector) AS similarity,
+                   strpos(lower(concat_ws(' ',m.entity_key,m.memory_type,m.scope::text,m.value::text)),
+                          lower(%s)) > 0 AS lexical
+              FROM memories m
+              LEFT JOIN memory_embeddings e ON e.user_id=m.user_id AND e.memory_id=m.memory_id
+               AND e.content_version=m.content_version AND e.provider='siliconflow'
+               AND e.model=%s AND e.model_version=%s AND e.dimensions=4096 AND e.generation_config=%s
+             WHERE m.user_id=%s AND m.status='active'
+               AND (m.applicable_from IS NULL OR m.applicable_from <= now())
+               AND (m.applicable_to IS NULL OR m.applicable_to > now())
+               AND (%s::text IS NULL OR m.space_id=%s)
+               AND (%s::text IS NULL OR m.entity_key=%s)
+        ) SELECT * FROM hits WHERE lexical OR similarity BETWEEN 0.3 AND 1.00001
+          ORDER BY lexical DESC, similarity DESC NULLS LAST, updated_at DESC, memory_id LIMIT %s""",
+        (literal, request.query.strip(), settings.embedding_model if settings else None,
+         getattr(settings, "embedding_version", ""), Jsonb(generation_config(settings)),
+         user_id, request.space_id, request.space_id, request.entity_key, request.entity_key, request.limit)
+    ).fetchall()
+    return [{**_memory(row), "similarity": row[12], "lexical_match": row[13]} for row in rows]
 
 
 def list_candidates(db, user_id: str, status: str = "pending") -> dict[str, Any]:
@@ -231,10 +234,21 @@ def _finish(db, user_id: str, operation_id: UUID, result: dict[str, Any]) -> dic
 
 def create_candidate(db, user_id: str, payload: MemoryInput) -> dict[str, Any]:
     body = payload.model_dump(mode="json", exclude={"operation_id"})
+    if not payload.entity_key.strip() or not payload.memory_type.strip() or not payload.value:
+        raise ApiError(422, "invalid_memory", "请补全记忆内容")
+    try:
+        encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf8")
+    except (ValueError, UnicodeError) as exc:
+        raise ApiError(422, "invalid_memory", "记忆内容无效") from exc
+    if len(encoded) > 16384 or b"\\u0000" in encoded:
+        raise ApiError(422, "invalid_memory", "记忆内容过长或包含无效字符")
     digest = hashlib.sha256(_json(["memory.candidate.create", body]).encode()).hexdigest()
     replay = _claim(db, user_id, payload.operation_id, "memory.candidate.create", None, digest)
     if replay is not None:
         return replay
+    if payload.space_id is not None and not db.execute(
+            "SELECT 1 FROM spaces WHERE space_id=%s", (payload.space_id,)).fetchone():
+        raise ApiError(422, "invalid_memory_space", "记忆空间不存在")
     candidate_id = uuid4()
     content_sha = content_digest(**body)
     db.execute(
@@ -248,10 +262,46 @@ def create_candidate(db, user_id: str, payload: MemoryInput) -> dict[str, Any]:
     return _finish(db, user_id, payload.operation_id, result)
 
 
+def _decision_digest(action: str, target: UUID, payload: CandidateDecision) -> str:
+    # Preserve old request fingerprints when no optional guard was provided.
+    guards = payload.model_dump(mode="json", exclude={"operation_id"}, exclude_none=True)
+    key = [action, str(target)]
+    return hashlib.sha256(_json([*key, guards] if guards else key).encode()).hexdigest()
+
+
+def _check_decision(payload: CandidateDecision, version: int, digest: str | None) -> None:
+    if payload.expected_version is not None and payload.expected_version != version:
+        raise ApiError(409, "version_conflict", "记忆版本已变化", current_version=version)
+    if payload.content_sha256 is not None and payload.content_sha256 != digest:
+        raise ApiError(409, "confirmation_expired", "记忆内容已变化，请重新核对")
+
+
+def _check_replacement(db, user_id, row, payload: CandidateDecision) -> None:
+    # Workflow.write locks the account before this lookup, including the empty case.
+    matches = db.execute(
+        """SELECT memory_id, content_version FROM memories
+           WHERE user_id=%s AND status='active' AND space_id IS NOT DISTINCT FROM %s::text
+             AND entity_key=%s AND memory_type=%s AND scope=%s
+           ORDER BY updated_at DESC, memory_id LIMIT 2 FOR UPDATE""",
+        (user_id, row[1], row[2], row[3], Jsonb(row[4]))).fetchall()
+    if not matches:
+        if payload.replace_memory_id is not None:
+            raise ApiError(409, "memory_changed", "待替换的记忆已变化")
+        _check_decision(payload, 1, row[7])
+        return
+    memory_id, version = matches[0]
+    if len(matches) > 1 or payload.replace_memory_id != memory_id:
+        raise ApiError(409, "memory_conflict", "请核对同一范围内的记忆并明确是否替换",
+                       existing=_memory(_memory_row(db, user_id, memory_id)))
+    _check_decision(payload, version, row[7])
+    db.execute("UPDATE memories SET status='inactive',updated_at=clock_timestamp() "
+               "WHERE user_id=%s AND memory_id=%s", (user_id, memory_id))
+
+
 def decide_candidate(db, user_id: str, candidate_id: UUID, payload: CandidateDecision,
                      decision: Literal["accepted", "rejected"]) -> dict[str, Any]:
-    digest = hashlib.sha256(_json([f"memory.candidate.{decision}", str(candidate_id)]).encode()).hexdigest()
     action = f"memory.candidate.{decision}"
+    digest = _decision_digest(action, candidate_id, payload)
     replay = _claim(db, user_id, payload.operation_id, action, candidate_id, digest)
     if replay is not None:
         return replay
@@ -264,6 +314,7 @@ def decide_candidate(db, user_id: str, candidate_id: UUID, payload: CandidateDec
         raise ApiError(409, "candidate_already_decided", "记忆候选已经处理")
     memory = None
     if decision == "accepted":
+        _check_replacement(db, user_id, row, payload)
         memory_id = uuid4()
         db.execute(
             "INSERT INTO memories(memory_id,user_id,space_id,entity_key,memory_type,scope,value) VALUES (%s,%s,%s,%s,%s,%s,%s)",
@@ -276,11 +327,11 @@ def decide_candidate(db, user_id: str, candidate_id: UUID, payload: CandidateDec
             "SELECT memory_id,space_id,entity_key,memory_type,scope,value,content_version,status,applicable_from,applicable_to,created_at,updated_at "
             "FROM memories WHERE user_id=%s AND memory_id=%s", (user_id, memory_id)).fetchone())
     else:
+        if payload.replace_memory_id is not None:
+            raise ApiError(422, "invalid_request", "拒绝候选时不能替换记忆")
+        _check_decision(payload, 1, row[7])
         db.execute("UPDATE memory_candidates SET status='rejected',updated_at=clock_timestamp() "
                    "WHERE user_id=%s AND candidate_id=%s", (user_id, candidate_id))
-        db.execute("INSERT INTO memory_confirmations(memory_id,user_id,decision,content_sha256) VALUES "
-                   "((SELECT memory_id FROM memories WHERE user_id=%s AND memory_id=%s),%s,'rejected',%s)",
-                   (user_id, row[9], user_id, row[7])) if row[9] else None
     result = {"candidate": _candidate(db.execute(
         "SELECT candidate_id,space_id,entity_key,memory_type,scope,value,source,content_sha256,status,memory_id,created_at,updated_at "
         "FROM memory_candidates WHERE user_id=%s AND candidate_id=%s", (user_id, candidate_id)).fetchone()),
@@ -290,8 +341,10 @@ def decide_candidate(db, user_id: str, candidate_id: UUID, payload: CandidateDec
 
 def _memory_action(db, user_id: str, memory_id: UUID, payload: CandidateDecision,
                    action: Literal["disable", "delete"]) -> dict[str, Any]:
-    digest = hashlib.sha256(_json([f"memory.{action}", str(memory_id)]).encode()).hexdigest()
     op = f"memory.{action}"
+    if payload.replace_memory_id is not None:
+        raise ApiError(422, "invalid_request", "仅确认候选时可以替换记忆")
+    digest = _decision_digest(op, memory_id, payload)
     replay = _claim(db, user_id, payload.operation_id, op, memory_id, digest)
     if replay is not None:
         return replay
@@ -300,15 +353,19 @@ def _memory_action(db, user_id: str, memory_id: UUID, payload: CandidateDecision
         "FROM memories WHERE user_id=%s AND memory_id=%s FOR UPDATE", (user_id, memory_id)).fetchone()
     if not row:
         raise ApiError(404, "memory_not_found", "记忆不存在")
+    if row[7] == "deleted":
+        raise ApiError(404, "memory_not_found", "记忆不存在")
+    accepted = db.execute("SELECT content_sha256 FROM memory_confirmations "
+                          "WHERE user_id=%s AND memory_id=%s AND decision='accepted' "
+                          "ORDER BY confirmed_at DESC LIMIT 1", (user_id, memory_id)).fetchone()
+    _check_decision(payload, row[6], accepted[0] if accepted else None)
     if action == "disable":
         if row[7] == "active":
             db.execute("UPDATE memories SET status='inactive',updated_at=clock_timestamp() WHERE user_id=%s AND memory_id=%s",
                        (user_id, memory_id))
     else:
-        if row[7] != "deleted":
-            db.execute("UPDATE memories SET status='deleted',value='{}'::jsonb,updated_at=clock_timestamp() WHERE user_id=%s AND memory_id=%s",
-                       (user_id, memory_id))
-    result = {"memory": _memory(db.execute(
-        "SELECT memory_id,space_id,entity_key,memory_type,scope,value,content_version,status,applicable_from,applicable_to,created_at,updated_at "
-        "FROM memories WHERE user_id=%s AND memory_id=%s", (user_id, memory_id)).fetchone())}
+        # The privacy trigger also scrubs candidate, vector and operation data.
+        db.execute("UPDATE memories SET status='deleted',updated_at=clock_timestamp() "
+                   "WHERE user_id=%s AND memory_id=%s", (user_id, memory_id))
+    result = {"memory": _memory(_memory_row(db, user_id, memory_id))}
     return _finish(db, user_id, payload.operation_id, result)

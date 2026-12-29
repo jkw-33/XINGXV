@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 from model_gateway import (
     ModelNotConfigured,
+    ModelResponseError,
     ModelSettings,
     SiliconFlowGateway,
 )
@@ -56,6 +57,18 @@ class SiliconFlowGatewayTests(unittest.TestCase):
 
         fake_client.chat.completions.create.assert_called_once()
         fake_client.embeddings.create.assert_called_once()
+
+    def test_network_timeout_is_safe_provider_error(self):
+        fake_client = Mock()
+        fake_client.chat.completions.create.side_effect = TimeoutError("fixture timeout")
+        fake_client.embeddings.create.side_effect = OSError("fixture offline")
+        gateway = SiliconFlowGateway(ModelSettings(api_key="test-secret"))
+
+        with patch.object(gateway, "_client_or_raise", return_value=fake_client):
+            with self.assertRaises(ModelResponseError):
+                gateway.chat([{"role": "user", "content": "hello"}])
+            with self.assertRaises(ModelResponseError):
+                gateway.embed(["hello"])
 
 
 if __name__ == "__main__":

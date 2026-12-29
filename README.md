@@ -2,7 +2,7 @@
 
 XINGXV 是为桌面浏览器设计的单日步行规划器。目标是让用户用自然语言或表单安排事项，确认草稿后获得一条标明步行、等待与风险的推荐行程。
 
-**当前提供本机多用户账户和校园行程工作台。** 可注册、登录、刷新恢复会话、退出并查看服务状态。登录后可读取[校园快照和地点候选](docs/spec/api.md)，内置路网含 17 个地点，北门到主教学楼按 200 米、120 秒标定。工作台支持搜索地点、时间轴预演、草稿编辑、确认规划、历史版本回看和中途重排。当前仅支持校园日手动模板，个人记忆和对话仍是本页辅助，不写入长期记忆。[校园参考底图](spaces/campus/reference.svg) 只用于对齐，不能用于现场导航。
+**当前提供本机多用户账户和校园行程工作台。** 可注册、登录、刷新恢复会话、退出并查看服务状态。登录后可读取[校园快照和地点候选](docs/spec/api.md)，内置路网含 17 个地点，北门到主教学楼按 200 米、120 秒标定。工作台支持搜索地点、时间轴预演、草稿编辑、确认规划、历史版本回看、中途重排、逐项复核的对话提案和个人记忆候选审核。对话默认本地解析，只有用户单次勾选才向硅基流动发送必要内容。记忆在确认后按账户保存，支持搜索、停用、删除和可选语义检索。[校园参考底图](spaces/campus/reference.svg) 只用于对齐，不能用于现场导航。
 
 ## 本地启动
 
@@ -41,4 +41,17 @@ docker compose ps
 
 ## 模型配置
 
-模型服务统一使用硅基流动的 OpenAI 兼容接口。复制 `.env.example` 为 `.env`，只填写 `SILICONFLOW_API_KEY` 即可。默认模型已经写入配置，分别是 `deepseek-ai/DeepSeek-V4-Flash` 和 `Qwen/Qwen3-Embedding-8B`，向量维度为 4096。`.env` 不会提交到 Git。配置检查只读取元数据，不会调用模型。检查配置请用 `docker compose config -q`，完整配置会展开密钥。当前工作台不主动调用模型，后续 AI 功能会复用这些变量。
+模型服务统一使用硅基流动的 OpenAI 兼容接口。复制 `.env.example` 为 `.env`，只填写 `SILICONFLOW_API_KEY` 即可。默认模型已经写入配置，分别是 `deepseek-ai/DeepSeek-V4-Flash` 和 `Qwen/Qwen3-Embedding-8B`，向量维度为 4096。`.env` 不会提交到 Git。配置检查只读取元数据，不会调用模型。检查配置请用 `docker compose config -q`，完整配置会展开密钥。工作台只有在对话或语义检索中得到本次明确同意时才调用模型，手动规划和无密钥流程保持可用。
+
+## M8 集成验收
+
+后端回归使用临时 pgvector 数据库完成，`python -m pytest backend -q --tb=short` 为 133 passed。无密钥部署检查覆盖 09:59 时间冲突、09:58 可行路线、进度反馈、重排、历史只读和账户隔离。已配置模型路径使用 `backend/tests/compose/model_fixture.py` 提供的本地合成 OpenAI 服务，覆盖意图提案、记忆向量、非字面语义命中和负控过滤，不会访问外部模型或产生费用。
+
+```sh
+python backend/tests/compose/check_manual.py 8080
+XINGXV_PORT=18085 docker compose -p xingxv-model-check -f compose.yaml -f backend/tests/compose/models.yaml up -d --build
+python backend/tests/compose/check_models.py 18085
+docker compose -p xingxv-model-check down -v --remove-orphans
+```
+
+正式入口沿用珊迪审定的 V6 工作台。对话提案逐项采纳到编辑器，记忆分待确认和有效记录，停用与删除需要二次确认，历史版本保持只读。CI 会在 PostgreSQL 服务中执行完整迁移并使用一次性受限 API 账户回归。

@@ -62,11 +62,13 @@ class Change(Write):
 class Create(Write):
     space_id: Key = "campus"
     snapshot_id: UUID | None = None
+    memory_id: UUID | None = None
     title: Title | None = None
     content: Content = Field(default_factory=Content)
 
 
 class Edit(Change):
+    memory_id: UUID | None = None
     title: Title | None = None
     content: Content | None = None
 

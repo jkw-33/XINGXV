@@ -1,5 +1,6 @@
 """Account-scoped M4 transactions. No connection is held while solving."""
 from contextlib import contextmanager
+from datetime import date
 import logging
 from uuid import uuid4
 
@@ -111,6 +112,60 @@ def pinned(db, draft):
     return data
 
 
+def lunch_impact(db, uid, data, content, memory_id):
+    """Resolve only a reviewed campus lunch location, never copy free-form memory data."""
+    lunch = next((t for t in content["tasks"] if t["task_id"] == "lunch"), None)
+    if (data["space_id"] != "campus" or content.get("template") != "campus-day"
+            or not content["day"] or not lunch or lunch["kind"] != "required"):
+        raise ApiError(422, "memory_not_applicable", "请先设置校园行程日期和必做午饭事项")
+    day = date.fromisoformat(content["day"])
+    day_type = "weekday" if day.weekday() < 5 else "weekend"
+    # A date-limited preference must cover the lunch window in the campus time zone.
+    start = max(content["earliest_start"] or 0, lunch["window_start"] or 0)
+    end = min(content["latest_end"], lunch["window_end"] if lunch["window_end"] is not None else 86400)
+    row = require(db.execute(
+        """SELECT content_version, value->>'place_id',
+                  status='active' AND (space_id IS NULL OR space_id=%s)
+                  AND entity_key='lunch' AND memory_type='place_preference'
+                  AND (scope='{}'::jsonb OR scope=%s)
+                  AND (applicable_from IS NULL OR applicable_from <=
+                       ((%s::date + %s * interval '1 second') AT TIME ZONE %s))
+                  AND (applicable_to IS NULL OR applicable_to >=
+                       ((%s::date + %s * interval '1 second') AT TIME ZONE %s))
+             FROM memories WHERE user_id=%s AND memory_id=%s""",
+        (data["space_id"], Jsonb({"day_type": day_type}), day, start, data["timezone"],
+         day, end, data["timezone"], uid, memory_id)).fetchone())
+    version, place_id, valid = row
+    if not valid or not any(p["category"] == "canteen" and p["location_id"] == place_id
+                            for p in data["locations"]):
+        raise ApiError(409, "memory_changed", "午饭偏好已失效或不适用于此行程，请重新选择")
+    return {"memory_id": str(memory_id), "content_version": version,
+            "task_id": "lunch", "location_id": place_id}
+
+
+def prepare_draft(db, uid, data, content, title, payload, previous=None):
+    # Omitting the binding preserves it on an unrelated edit. An explicit null
+    # detaches it, as does manually changing or removing the lunch location.
+    impact = None
+    prior = previous.get("memory_impact", []) if previous else []
+    if payload.memory_id:
+        impact = lunch_impact(db, uid, data, content, payload.memory_id)
+        content = {**content, "tasks": [
+            {**t, "location_id": impact["location_id"]} if t["task_id"] == "lunch" else t
+            for t in content["tasks"]]}
+    elif prior and "memory_id" not in payload.model_fields_set and any(
+        t["task_id"] == "lunch" and t["location_id"] == prior[0]["location_id"]
+        for t in content["tasks"]
+    ):
+        impact = prior[0]
+        if lunch_impact(db, uid, data, content, impact["memory_id"]) != impact:
+            raise ApiError(409, "memory_changed", "午饭偏好已更新，请重新选择")
+    document = draft_input(data, title, content, previous["progress"] if previous else None)
+    if impact:
+        document["memory_impact"] = [impact]
+    return document
+
+
 class Workflow:
     def __init__(self, store, session):
         self.store = store
@@ -170,7 +225,8 @@ class Workflow:
 
             if action == "draft.create":
                 data = snapshot(db, payload.space_id, payload.snapshot_id)
-                document = draft_input(data, payload.title, payload.content.model_dump(mode="json"))
+                document = prepare_draft(db, uid, data, payload.content.model_dump(mode="json"),
+                                         payload.title, payload)
                 target = uuid4()
                 db.execute("INSERT INTO drafts (user_id,draft_id,space_id) VALUES (%s,%s,%s)",
                            (uid, target, payload.space_id))
@@ -186,8 +242,8 @@ class Workflow:
                     if version and last_feedback(db, uid, version[0]):
                         raise ApiError(409, "progress_conflict", "请先根据当前进度重排")
                 content = payload.content.model_dump(mode="json") if payload.content else draft["content"]
-                document = draft_input(pinned(db, draft), body.get("title", draft["title"]),
-                                       content, draft["progress"])
+                document = prepare_draft(db, uid, pinned(db, draft), content,
+                                         body.get("title", draft["title"]), payload, draft)
                 result = append_draft(db, uid, target, draft["version"] + 1, document)
             elif action == "operation.cancel":
                 if op["status"] == "running":
@@ -235,6 +291,10 @@ class Workflow:
         updated = {**content, "tasks": remaining, "earliest_start": feedback["current_time"],
                    "start": feedback["location_id"]}
         document = draft_input(data, draft["title"], updated, feedback)
+        if draft.get("memory_impact") and "lunch" not in frozen:
+            # Keep the original binding until the user replaces or explicitly
+            # clears it. Confirmation below rejects stale or deleted sources.
+            document["memory_impact"] = draft["memory_impact"]
         return append_draft(db, uid, did, draft["version"] + 1, document)
 
     def confirm(self, did, payload):
@@ -265,6 +325,9 @@ class Workflow:
                     claim(db, uid, oid, "confirm.alias", canonical[0], fingerprint)
                     return current
             data = pinned(db, draft)
+            for impact in draft.get("memory_impact", []):
+                if lunch_impact(db, uid, data, draft["content"], impact["memory_id"]) != impact:
+                    raise ApiError(409, "memory_changed", "午饭偏好已更新，请重新选择")
             claim(db, uid, oid, "draft.confirm", vid, fingerprint)
 
         # Keep planner failures out of the commit transaction. An unavailable
@@ -319,12 +382,13 @@ def publish(db, uid, draft, document):
     vid, = db.execute(
         """INSERT INTO plan_versions
            (user_id,plan_id,draft_version_id,snapshot_id,version_number,status,
-            algorithm_version,configuration,timeline,route,risks,unsat_reason)
-           VALUES (%s,%s,%s,%s,%s,%s,'m3-deterministic-1',%s,%s,%s,%s,%s) RETURNING plan_version_id""",
+            algorithm_version,configuration,timeline,route,risks,unsat_reason,memory_impact)
+           VALUES (%s,%s,%s,%s,%s,%s,'m3-deterministic-1',%s,%s,%s,%s,%s,%s) RETURNING plan_version_id""",
         (uid, pid, draft["draft_version_id"], draft["snapshot_id"], number,
          "feasible" if feasible else "unsat", Jsonb(config), Jsonb(document["steps"]),
          Jsonb(document["route"]), Jsonb(["estimated_walking_time"] if document["route"] else []),
-         None if feasible else Jsonb({"reasons": document["reasons"]}))).fetchone()
+         None if feasible else Jsonb({"reasons": document["reasons"]}),
+         Jsonb(draft.get("memory_impact", [])))).fetchone()
     db.execute("UPDATE drafts SET status='confirmed',updated_at=now() WHERE user_id=%s AND draft_id=%s",
                (uid, did))
     return {"plan_id": str(pid), "plan_version": number, "plan_version_id": str(vid), "status": document["status"]}
@@ -348,4 +412,8 @@ def versions(db, uid, pid, number=None):
            WHERE v.user_id=%s AND v.plan_id=%s AND v.version_number=%s""", (uid, pid, number)).fetchone())
     if row["status"] == "unsat":
         row["status"] = "infeasible"
+    for impact in row["memory_impact"]:
+        source = db.execute("SELECT status FROM memories WHERE user_id=%s AND memory_id=%s",
+                            (uid, impact["memory_id"])).fetchone()
+        impact["source_status"] = source[0] if source else "deleted"
     return row

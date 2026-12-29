@@ -8,6 +8,7 @@ export type Draft = {
   minutes: number;
   parcel: boolean;
   note: string;
+  memoryId?: string;
 };
 
 export const initial: Draft = {

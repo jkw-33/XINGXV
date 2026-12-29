@@ -35,6 +35,7 @@ class ModelSettings:
     embedding_dimensions: int = 4096
     timeout_seconds: float = 30.0
     max_retries: int = 1
+    embedding_version: str = ""
 
     @classmethod
     def from_env(cls) -> "ModelSettings":
@@ -53,6 +54,7 @@ class ModelSettings:
                 "XINGXV_EMBEDDING_MODEL_ID", "Qwen/Qwen3-Embedding-8B"
             ).strip(),
             embedding_dimensions=dimensions,
+            embedding_version=os.getenv("XINGXV_EMBEDDING_VERSION", "").strip(),
             timeout_seconds=float(os.getenv("XINGXV_MODEL_TIMEOUT_SECONDS", "30")),
             max_retries=int(os.getenv("XINGXV_MODEL_MAX_RETRIES", "1")),
         )
@@ -109,7 +111,7 @@ class SiliconFlowGateway:
             raise ModelResponseError(
                 "SiliconFlow returned an invalid chat response."
             ) from exc
-        except OpenAIError as exc:
+        except (OpenAIError, OSError, TimeoutError) as exc:
             raise ModelResponseError(
                 "SiliconFlow chat request failed."
             ) from exc
@@ -132,7 +134,7 @@ class SiliconFlowGateway:
             raise ModelResponseError(
                 "SiliconFlow returned an invalid embedding response."
             ) from exc
-        except OpenAIError as exc:
+        except (OpenAIError, OSError, TimeoutError) as exc:
             raise ModelResponseError(
                 "SiliconFlow embedding request failed."
             ) from exc

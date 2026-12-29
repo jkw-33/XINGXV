@@ -28,6 +28,29 @@ jobs:
           python-version: '3.12'
       - name: Install backend dependencies
         run: python -m pip install -r backend/requirements.txt
+      - name: Bootstrap database roles and migrations
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: 5432
+          PGUSER: postgres
+          PGDATABASE: postgres
+        run: |
+          set -euo pipefail
+          # init.sql intentionally reads the API and publisher passwords from
+          # files. These values are disposable CI credentials and never enter
+          # the repository or test output.
+          api_password="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          publisher_password="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          sudo install -d -m 700 /client /publisher
+          printf '%s\n' "$api_password" | sudo tee /client/password >/dev/null
+          printf '%s\n' "$publisher_password" | sudo tee /publisher/password >/dev/null
+          sudo chmod 600 /client/password /publisher/password
+          # Run psql as root because init.sql reads the root-owned secret files
+          # through its backtick command substitution.
+          sudo psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -f backend/init.sql
+          sudo rm -f /client/password /publisher/password
+          sudo rmdir /client /publisher
+          printf 'M4_TEST_API_URL=postgresql://xingxv_api:%s@127.0.0.1:5432/postgres\n' "$api_password" >> "$GITHUB_ENV"
       - name: Run backend tests
         env:
           DATABASE_URL: postgresql://postgres@127.0.0.1:5432/postgres

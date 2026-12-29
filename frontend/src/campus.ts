@@ -11,7 +11,7 @@ type Content = {
   day:string; earliest_start:number; start:string;
   tasks:{task_id:string;location_id:string;duration_seconds:number}[];
 };
-type Document = {content:Content;title:string|null};
+type Document = {content:Content;title:string|null;memory_impact?:{memory_id:string}[]};
 export type Saved = Document & {
   draft_id:string; version:number; input_digest:string; snapshot_id:string; status:string;
 };
@@ -45,7 +45,7 @@ export function fields(source:Document, places:Place[]): Draft {
   const lunch = c.tasks.find(t=>t.task_id==="lunch");
   const meal = places.find(p=>p.place_id===lunch?.location_id);
   if (!lunch || !meal) throw new Error("当前草稿不符合校园午餐模板");
-  return {day:c.day, start:clock(c.earliest_start), midway:c.start==="main-teaching-building",
+  return {memoryId:source.memory_impact?.[0]?.memory_id,day:c.day, start:clock(c.earliest_start), midway:c.start==="main-teaching-building",
     lunch:meal.name, minutes:lunch.duration_seconds/60,
     parcel:c.tasks.some(t=>t.task_id==="parcel"), note:source.title ?? ""};
 }
@@ -143,7 +143,7 @@ export async function save(campus:Campus, draft:Draft, base:Saved|null) {
         duration_seconds:600,window_start:41400,priority:1}]:[]),
     ],
   };
-  const body = {title:draft.note, content};
+  const body = {title:draft.note, content, memory_id:draft.memoryId ?? null};
   const result = base
     ? await scoped<{draft:Saved}>(campus.account,"/drafts/"+base.draft_id,
       {...body,expected_version:base.version},"PATCH")

@@ -27,7 +27,9 @@ def database():
 @pytest.fixture
 def client(database, monkeypatch):
     monkeypatch.delenv("XINGXV_COOKIE_SECURE", raising=False)
-    monkeypatch.setenv("XINGXV_DATABASE_URL", URL)
+    monkeypatch.setenv("XINGXV_DATABASE_URL", os.getenv("M4_TEST_API_URL", URL))
+    monkeypatch.setattr(main, "_auth_limiter", main.AuthRateLimiter())
+    monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
     monkeypatch.setattr(main, "_store", main.PostgresStore())
     with TestClient(main.app, base_url="http://testserver:8080", headers=HEADERS) as api:
         response = api.post("/api/v1/auth/register", json={
@@ -97,6 +99,7 @@ class FakeEmbeddingGateway:
     class Settings:
         embedding_model = "Qwen/test"
         embedding_dimensions = 4096
+        embedding_version = "v1"
 
     configured = True
     settings = Settings()
@@ -123,6 +126,35 @@ def test_embedding_and_semantic_search_are_account_scoped(client, monkeypatch):
                                                         "password": uuid4().hex})
     assert other.status_code == 201
     assert client.get("/api/v1/memories/search?semantic=true&query=cafeteria").json()["items"] == []
+
+
+def test_semantic_search_returns_non_literal_match_and_isolates_model_version(client, monkeypatch):
+    """A semantic hit must not depend on a shared lexical token or stale model rows."""
+    _, row = candidate(client)
+    accepted = client.post(f"/api/v1/memory-candidates/{row['candidate_id']}/confirm",
+                           json={"operation_id": str(uuid4())}).json()["memory"]
+    monkeypatch.setattr(main, "SiliconFlowGateway", FakeEmbeddingGateway)
+    embedded = client.post(f"/api/v1/memories/{accepted['memory_id']}/embed",
+                           json={"operation_id": str(uuid4())})
+    assert embedded.status_code == 200, embedded.text
+
+    # This phrase is intentionally absent from the memory's entity, type and value.
+    semantic = client.post("/api/v1/memories/search", json={
+        "query": "午餐地点偏好", "semantic": True, "limit": 10,
+    })
+    assert semantic.status_code == 200, semantic.text
+    assert semantic.json()["vector_search"] == "available"
+    assert [item["memory_id"] for item in semantic.json()["items"]] == [accepted["memory_id"]]
+    assert semantic.json()["items"][0]["lexical_match"] is False
+
+    # A changed embedding model version must not reuse the v1 row.
+    monkeypatch.setattr(FakeEmbeddingGateway.Settings, "embedding_version", "v2")
+    isolated = client.post("/api/v1/memories/search", json={
+        "query": "完全不同的语义", "semantic": True, "limit": 10,
+    })
+    assert isolated.status_code == 200, isolated.text
+    assert isolated.json()["vector_search"] == "available"
+    assert isolated.json()["items"] == []
 
 
 def test_semantic_search_degrades_without_key(client, monkeypatch):
