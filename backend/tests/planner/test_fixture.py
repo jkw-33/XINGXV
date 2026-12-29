@@ -39,6 +39,14 @@ class CampusFixtureTests(unittest.TestCase):
         self.assertEqual(self.graph.locations[MAIN].name, "主教学楼")
         self.assertIn("主教", self.graph.locations[MAIN].aliases)
 
+    def test_static_loader_explicitly_blocks_edge_schedules(self):
+        for key in ("availability", "availability_windows"):
+            with self.subTest(field=key):
+                raw = read_fixture()
+                raw["edges"][0][key] = [[3600, 7200]]
+                with self.assertRaisesRegex(ValueError, rf"edges\[0\]\.{key}.*departure time"):
+                    load_snapshot(raw)
+
     def test_all_places_are_reachable_with_exact_leg_rounding(self):
         graph = self.graph
         arrivals = {loc.arrival_node for loc in graph.locations.values()}

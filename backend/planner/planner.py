@@ -157,6 +157,7 @@ class _Candidate:
     distance: int
     travel: int
     wait: int
+    preference_misses: int = 0
 
 
 def deterministic_plan(
@@ -191,7 +192,7 @@ class _PlanningStop(Exception):
         self.status = status
 
 
-def _preferred_route(graph: GraphSnapshot, start: str, goal: str, edge_ids: tuple[str, ...]) -> RouteResult | None:
+def _preferred_route(graph: GraphSnapshot, edge_ids: tuple[str, ...]) -> RouteResult | None:
     if not edge_ids:
         return None
     by_id = {edge.edge_id: edge for edge in graph.edges}
@@ -201,17 +202,14 @@ def _preferred_route(graph: GraphSnapshot, start: str, goal: str, edge_ids: tupl
         if edge is None:
             return RouteResult(False, status="data_gap", reason=f"missing preferred edge {edge_id}")
         edges.append(edge)
-    try:
-        start_node, goal_node = graph.node_for(start), graph.node_for(goal)
-    except KeyError as exc:
-        return RouteResult(False, status="data_gap", reason=str(exc))
-    if not edges or edges[0].from_node != start_node or edges[-1].to_node != goal_node:
-        return None
     if any(a.to_node != b.from_node for a, b in zip(edges, edges[1:])):
         return RouteResult(False, status="data_gap", reason="preferred route edges are not contiguous")
-    if any(edge.status != "open" or edge.availability_intervals == () or edge.time_dependent for edge in edges):
-        return RouteResult(False, status="data_gap", reason="preferred route contains unavailable edge")
-    return RouteResult(True, (start_node,) + tuple(edge.to_node for edge in edges), tuple(edge_ids),
+    if any(edge.status == "closed" or edge.availability_intervals == () for edge in edges):
+        return None
+    for edge in edges:
+        if edge.status == "unknown" or edge.time_dependent:
+            return RouteResult(False, status="data_gap", reason=f"unverified preferred edge {edge.edge_id}")
+    return RouteResult(True, (edges[0].from_node,) + tuple(edge.to_node for edge in edges), tuple(edge_ids),
                        sum(edge.length_mm for edge in edges), rounded_seconds(sum(edge.travel_ticks for edge in edges)),
                        graph.snapshot_id)
 
@@ -219,11 +217,9 @@ def _preferred_route(graph: GraphSnapshot, start: str, goal: str, edge_ids: tupl
 def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) -> PlanResult:
     checkpoint()
     graph = request.graph
-    preferences = request.preferred_route or request.route_preferences
-    edge_ids = {edge.edge_id for edge in graph.edges}
-    missing_preferences = tuple(edge_id for edge_id in preferences if edge_id not in edge_ids)
-    if missing_preferences:
-        return PlanResult("data_gap", reasons=(f"missing preferred edge {missing_preferences[0]}",))
+    preferred = _preferred_route(graph, request.preferred_route or request.route_preferences)
+    if preferred is not None and not preferred.reachable:
+        return PlanResult("data_gap", reasons=(preferred.reason,))
     for endpoint in (request.start, request.destination):
         if endpoint is None:
             continue
@@ -258,21 +254,18 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
     data_gap_reasons: set[str] = set()
 
     @lru_cache(maxsize=None)
-    def route_for(start: str, end: str) -> RouteResult:
-        # Each invocation is bound to exactly one immutable graph and cost profile.
+    def routes_for(start: str, end: str) -> tuple[tuple[RouteResult, int], ...]:
+        # Each option carries its preference penalty. Later constraints may
+        # require the faster leg even if this stop alone has ample slack.
         direct = dijkstra(graph, start, end, checkpoint=checkpoint)
-        preferred = _preferred_route(graph, start, end, request.preferred_route or request.route_preferences)
-        if preferred is None:
-            return direct
-        if not preferred.reachable:
-            if start == request.start and end == request.destination:
-                return preferred
-            return direct
-        if not direct.reachable:
-            return direct
-        if request.max_detour_seconds is None or preferred.duration_seconds <= direct.duration_seconds + request.max_detour_seconds:
-            return preferred
-        return direct
+        if (preferred and direct.reachable and direct.edge_path
+                and preferred.edge_path != direct.edge_path
+                and preferred.node_path[0] == direct.node_path[0]
+                and preferred.node_path[-1] == direct.node_path[-1]
+                and (request.max_detour_seconds is None or
+                     preferred.duration_seconds <= direct.duration_seconds + request.max_detour_seconds)):
+            return ((preferred, 0), (direct, 1))
+        return ((direct, 0),)
 
     def failure(label: str, route: RouteResult) -> None:
         errors = data_gap_reasons if route.status == "data_gap" else hard_failure_reasons
@@ -285,10 +278,20 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
         if not graph.nodes[current_node].allows_waiting:
             return None
         wait = target - c.now
-        return _Candidate(c.steps + [PlanStep("wait", None, c.place, c.place, c.now, target, duration_seconds=wait)], c.selected[:], target, c.place, c.distance, c.travel, c.wait + wait)
+        step = PlanStep("wait", None, c.place, c.place, c.now, target, duration_seconds=wait)
+        return _Candidate(c.steps + [step], c.selected[:], target, c.place, c.distance,
+                          c.travel, c.wait + wait, c.preference_misses)
 
-    def execute(c: _Candidate, task: PlannerTask) -> _Candidate | None:
-        route = route_for(c.place, task.location_id)
+    def travel(c: _Candidate, end: str, route: RouteResult, penalty: int) -> _Candidate:
+        arrival = c.now + route.duration_seconds
+        steps = c.steps[:]
+        if route.edge_path:
+            steps.append(PlanStep("travel", None, c.place, end, c.now, arrival,
+                                  route.edge_path, route.node_path, route.duration_seconds))
+        return _Candidate(steps, c.selected[:], arrival, end, c.distance + route.distance_mm,
+                          c.travel + route.duration_seconds, c.wait, c.preference_misses + penalty)
+
+    def execute(c: _Candidate, task: PlannerTask, route: RouteResult, penalty: int) -> _Candidate | None:
         if not route.reachable:
             failure(task.task_id, route)
             return None
@@ -299,13 +302,8 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
                 data_gap_reasons.add(f"{task.task_id}: waiting requires another route")
                 return None
             c = delayed
-        now = c.now
-        steps = c.steps[:]
-        if route.edge_path:
-            end = now + route.duration_seconds
-            steps.append(PlanStep("travel", None, c.place, task.location_id, now, end, route.edge_path, route.node_path, route.duration_seconds))
-            now = end
-        candidate = _Candidate(steps, c.selected[:], now, task.location_id, c.distance + (route.distance_mm or 0), c.travel + (route.duration_seconds or 0), c.wait)
+        candidate = travel(c, task.location_id, route, penalty)
+        now = candidate.now
         if task.kind == "fixed":
             assert task.fixed_start is not None and task.fixed_end is not None
             if now > task.fixed_start:
@@ -348,28 +346,30 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
     best = best_key = None
 
     def rank(c):
-        # For the same ordered IDs routing and earliest valid starts are deterministic.
-        return c.distance, c.wait, c.selected
+        key = (c.preference_misses, c.distance, c.wait, c.selected)
+        if not preferred:
+            return key  # Task order alone determines the path and start times.
+        return (*key, tuple(e for step in c.steps for e in step.edge_ids),
+                tuple(step.start for step in c.steps))
 
-    def finish(c, utility):
+    def consider(c, utility):
         nonlocal best, best_key
-        if request.destination is not None:
-            route = route_for(c.place, request.destination)
-            if not route.reachable:
-                failure("destination", route)
-                return
-            if route.edge_path:
-                end = c.now + route.duration_seconds
-                travel = PlanStep("travel", None, c.place, request.destination, c.now, end,
-                                  route.edge_path, route.node_path, route.duration_seconds)
-                c = _Candidate(c.steps + [travel], c.selected, end, request.destination,
-                               c.distance + route.distance_mm, c.travel + route.duration_seconds, c.wait)
         if c.now > request.latest_end:
             hard_failure_reasons.add("plan exceeds latest end")
             return
         key = (-utility, *rank(c))
         if best_key is None or key < best_key:
             best, best_key = c, key
+
+    def finish(c, utility):
+        if request.destination is None:
+            consider(c, utility)
+            return
+        for route, penalty in routes_for(c.place, request.destination):
+            if not route.reachable:
+                failure("destination", route)
+                continue
+            consider(travel(c, request.destination, route, penalty), utility)
 
     arrivals_allow_wait = all(graph.nodes[graph.node_for(t.location_id)].allows_waiting for t in tasks)
     for mask, groups in enumerate(states):
@@ -381,28 +381,30 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
         choices = [(i, t) for i, t in remaining if t.kind != "fixed" or t.fixed_start == first_fixed]
         utility = sum(t.priority for i, t in enumerate(tasks) if t.kind == "optional" and mask >> i & 1)
         for place, arrivals in groups.items():
-            # Strictly shorter walks dominate later arrivals only where we can
-            # reproduce their schedule by waiting. Equal distances may tie on wait.
+            # Waiting can reproduce a later schedule only at waitable nodes.
+            # A shorter walk with more misses cannot dominate a preferred leg.
             can_wait = arrivals_allow_wait and graph.nodes[graph.node_for(place)].allows_waiting
-            shortest = None
+            best_cost = None
             for now in sorted(arrivals):
                 c = arrivals[now]
-                if can_wait and shortest is not None and c.distance > shortest:
+                cost = (c.preference_misses, c.distance)
+                if can_wait and best_cost is not None and cost > best_cost:
                     continue
-                shortest = c.distance if shortest is None else min(shortest, c.distance)
+                best_cost = cost
                 if mask & required == required:
                     finish(c, utility)
                 for i, task in choices:
-                    nxt = execute(c, task)
-                    if nxt is None:
-                        continue
-                    if nxt.now > request.latest_end:
-                        hard_failure_reasons.add(f"{task.task_id}: exceeds latest end")
-                        continue
-                    bucket = states[mask | (1 << i)].setdefault(nxt.place, {})
-                    old = bucket.get(nxt.now)
-                    if old is None or rank(nxt) < rank(old):
-                        bucket[nxt.now] = nxt
+                    for route, penalty in routes_for(c.place, task.location_id):
+                        nxt = execute(c, task, route, penalty)
+                        if nxt is None:
+                            continue
+                        if nxt.now > request.latest_end:
+                            hard_failure_reasons.add(f"{task.task_id}: exceeds latest end")
+                            continue
+                        bucket = states[mask | (1 << i)].setdefault(nxt.place, {})
+                        old = bucket.get(nxt.now)
+                        if old is None or rank(nxt) < rank(old):
+                            bucket[nxt.now] = nxt
         groups.clear()
 
     if best is None:

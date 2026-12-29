@@ -31,11 +31,15 @@ M3 用小规模独立穷举交叉验证可行性与排序，覆盖零转场、�
 
 `backend/planner/planner.py` 提供无数据库、无 HTTP、无随机数和无系统时钟的纯函数 `deterministic_plan(PlanRequest)`（别名 `plan`）。`PlanRequest` 接受起点、日内整数秒边界、快照、最多 10 个 `PlannerTask` 和可选终点。任务是固定事件、必做任务或可选任务，支持正时长、左闭右开时间窗、固定事件起止和可选任务正整数优先级。起终点不计入 10 项上限。
 
-搜索按完成集合、地点与时刻保存最优前缀，固定事件按其开始时间锁定。所有硬任务完成后可以终止，也可以继续选取可选任务。只在可等待且后续到达点均允许等待时，用更早且距离严格更短的前缀剪枝。路线缓存只在本次计算内复用。路由由有向图 Dijkstra 提供。提前到达只会在 `allows_waiting` 的节点生成 `wait` 步骤，窗口、固定事件和终点都验证 `latest_end`。地点关闭的硬任务给出 `infeasible`，关键开放状态或地点未知给出 `data_gap`，可选任务则记录舍弃原因。可行结果只有一个，结果排序依次考虑可选优先级收益、步行、等待和任务/边/时间序列，序列比较稳定。
+搜索按完成集合、地点与时刻保存最优前缀，固定事件按开始时间锁定。所有硬任务完成后可以终止，也可以继续选取可选任务。只有当前位置及后续到达点均允许等待，且较早前缀的「偏好违背次数、步行距离」按字典序严格更小时，才剪去较晚前缀。两项相同时保留不同时刻，继续比较等待成本。路线缓存只在本次计算内复用。提前到达只会在 `allows_waiting` 的节点生成 `wait` 步骤，窗口、固定事件和终点都验证 `latest_end`。地点关闭的硬任务给出 `infeasible`，关键开放状态或地点未知给出 `data_gap`，可选任务则记录舍弃原因。完整可行结果按可选收益降序、偏好违背次数、步行距离、等待时长和任务、边、起始时刻序列依次决胜，只返回一条方案。
 
 `PlanResult` 状态为 `feasible`、`infeasible`、`data_gap`、`cancelled` 或 `timed_out`，含完整时间轴、选中任务、可选舍弃原因、边和节点序列及距离耗时。不会返回尚未完整搜索的候选。`Edge.availability`（别名 `availability_windows`）使用日内整数秒区间表示分时开放边，静态 API 在必须经过此类边时返回 `data_gap`，不会假设任意时刻可通行。
 
-`PlanRequest.preferred_route`（别名 `route_preferences`）可列出一条优先边序列，`max_detour_seconds` 限定相对最短路线的额外秒数。完整优先路径在限制内时采用该路径，超出限制时回退最短路线，边 ID 缺失或路径不连续时返回 `data_gap`。`cancel_check` 可返回取消信号，`max_expansions` 是确定性的搜索展开预算，也可在 `deterministic_plan` 调用时传入同名参数。取消或预算耗尽会丢弃候选并返回对应终态，不返回部分路线。
+静态校园快照加载器 `load_snapshot` 对包含 `availability` 或 `availability_windows` 的边抛出 `ValueError`，标明字段位置及缺少出发时刻的限制，避免把分时边加载为全天开放。
+
+`PlanRequest.preferred_route`（别名 `route_preferences`）指定一条连续有向路径，`max_detour_seconds` 限定每段相对 Dijkstra 最快路线的额外秒数。起讫节点匹配且在上限内时，两条不同路线都进入搜索，包括终点段。每次有此选择却走最快路线计一次偏好违背。超限或已知关闭时仅走最快可通行路线。偏好边缺失、路径不连续或通行情况无法验证时返回 `data_gap`。
+
+`cancel_check` 可返回取消信号，`max_expansions` 是确定性的搜索展开预算，也可在 `deterministic_plan` 调用时传入同名参数。取消或预算耗尽会丢弃候选并返回对应终态，不返回部分路线。
 
 ## 本地样例测量
 

@@ -60,6 +60,10 @@ def _records(raw, key, id_key, fields):
     seen = set()
     for index, row in enumerate(rows):
         field = f"{key}[{index}]"
+        if key == "edges" and isinstance(row, dict):
+            for name in ("availability", "availability_windows"):
+                _check(name not in row, f"{field}.{name}",
+                       "static snapshot cannot evaluate edge windows without a departure time")
         _fields(row, field, fields)
         identifier = _text(row[id_key], f"{field}.{id_key}")
         _check(identifier not in seen, f"{field}.{id_key}", f"duplicate {identifier}")

@@ -5,7 +5,77 @@ from backend.planner import Edge, PlanRequest, PlannerTask, deterministic_plan, 
 from backend.tests.planner.test_core import fixture_graph
 
 
+def preferred_request(*tasks, destination=None, latest=1000):
+    graph = fixture_graph()
+    scenic = Edge("scenic", "north", "hall",
+                  (graph.nodes["north"].coordinate, graph.nodes["hall"].coordinate),
+                  250000, 150, "survey", graph.snapshot_id)
+    return PlanRequest(replace(graph, edges=graph.edges + (scenic,)), "north-gate",
+                       0, latest, tasks, destination, preferred_route=("scenic",),
+                       max_detour_seconds=30)
+
+
 class M3CompletionTests(unittest.TestCase):
+    def test_fixed_start_beats_preference_and_equal_finish_retains_preference(self):
+        event = PlannerTask("f", "Class", "hall", "fixed", fixed_start=120, fixed_end=180)
+        for start, expected in [(119, None), (120, 120), (150, 150)]:
+            with self.subTest(start=start):
+                result = deterministic_plan(preferred_request(replace(event, fixed_start=start)))
+                if expected is None:
+                    self.assertEqual(result.status, "infeasible")
+                else:
+                    self.assertTrue(result.feasible)
+                    self.assertEqual(result.total_travel_seconds, expected)
+
+    def test_later_event_can_force_faster_prefix_across_multiple_tasks(self):
+        a = PlannerTask("a", "Collect", "hall", duration_seconds=10, window_end=160)
+        b = PlannerTask("b", "Return", "hall", duration_seconds=10, window_end=170)
+        event = PlannerTask("f", "Class", "north-gate", "fixed", fixed_start=260, fixed_end=300)
+        request = preferred_request(b, event, a)
+        result = deterministic_plan(request)
+        self.assertEqual(result.selected_task_ids, ("a", "b", "f"))
+        self.assertEqual(result.total_travel_seconds, 240)
+        self.assertEqual(result.as_dict(), deterministic_plan(replace(request, tasks=(a, b, event))).as_dict())
+
+    def test_optional_utility_beats_preference(self):
+        a = PlannerTask("a", "Collect", "hall", duration_seconds=10)
+        b = PlannerTask("b", "Return", "hall", "optional", 10, window_start=130)
+        result = deterministic_plan(preferred_request(a, b, latest=160))
+        self.assertEqual(result.selected_task_ids, ("a", "b"))
+        self.assertEqual(result.total_travel_seconds, 120)
+
+    def test_destination_can_constrain_last_leg_or_earlier_preference(self):
+        for latest, expected in [(120, 120), (150, 150)]:
+            result = deterministic_plan(preferred_request(destination="hall", latest=latest))
+            self.assertTrue(result.feasible)
+            self.assertEqual(result.total_travel_seconds, expected)
+        task = PlannerTask("a", "Collect", "hall", duration_seconds=10)
+        for latest, expected in [(250, 240), (280, 270)]:
+            result = deterministic_plan(preferred_request(task, destination="north-gate", latest=latest))
+            self.assertTrue(result.feasible)
+            self.assertEqual(result.total_travel_seconds, expected)
+
+    def test_repeated_leg_tie_uses_edge_ids_when_only_one_detour_fits(self):
+        a = PlannerTask("a", "Collect", "hall", duration_seconds=10, window_end=160)
+        b = PlannerTask("b", "Return", "north-gate", duration_seconds=10, window_start=250)
+        request = preferred_request(a, b, destination="hall", latest=410)
+        result = deterministic_plan(request)
+        self.assertEqual(result.selected_task_ids, ("a", "b"))
+        self.assertEqual([step.edge_ids for step in result.steps if step.step_type == "travel"],
+                         [("a-north-mid", "b-mid-hall"), ("c-hall-mid", "d-mid-north"), ("scenic",)])
+        self.assertEqual(result.steps[-1].end, 410)
+
+    def test_unverified_preference_blocks_and_closed_preference_falls_back(self):
+        request = preferred_request(destination="hall")
+        graph = request.graph
+        for change, status in [({"availability": ((60, 900),)}, "data_gap"),
+                               ({"status": "closed"}, "feasible")]:
+            with self.subTest(change=change):
+                edges = graph.edges[:-1] + (replace(graph.edges[-1], **change),)
+                result = deterministic_plan(replace(request, graph=replace(graph, edges=edges)))
+                self.assertEqual(result.status, status)
+                self.assertEqual(result.total_travel_seconds, 120 if result.feasible else 0)
+
     def test_time_dependent_edge_is_explicit_data_gap(self):
         graph = fixture_graph()
         dynamic = Edge("dynamic", "north", "hall",
