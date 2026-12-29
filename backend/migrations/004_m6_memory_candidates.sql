@@ -29,6 +29,7 @@ DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xingxv_api') THEN
         GRANT SELECT, INSERT ON memories, memory_candidates, memory_confirmations, operations TO xingxv_api;
+        GRANT SELECT, INSERT, UPDATE (embedding, generation_config) ON memory_embeddings TO xingxv_api;
         GRANT UPDATE (status, updated_at, content_version, value) ON memories TO xingxv_api;
         GRANT UPDATE (status, updated_at, memory_id) ON memory_candidates TO xingxv_api;
         GRANT UPDATE (status, result, completed_at) ON operations TO xingxv_api;

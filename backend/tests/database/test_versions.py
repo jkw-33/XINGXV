@@ -59,3 +59,8 @@ def test_role_has_append_only_access(db):
                       has_any_column_privilege('xingxv_api',%s,'UPDATE'),
                       has_table_privilege('xingxv_api',%s,'DELETE')""",
             (table, table, table)).fetchone() == (True, False, False)
+    assert db.execute(
+        """SELECT has_table_privilege('xingxv_api','memory_embeddings','INSERT'),
+                         has_column_privilege('xingxv_api','memory_embeddings','embedding','UPDATE'),
+                         has_table_privilege('xingxv_api','memory_embeddings','DELETE')"""
+    ).fetchone() == (True, True, False)
