@@ -257,7 +257,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const last = route.stops.at(-1)!;
 
   const nav = (title:Panel,icon:keyof typeof paths) =>
-    <button aria-pressed={panel===title} onClick={()=>open(panel===title?null:title)}><Icon name={icon}/>{title}</button>;
+    <button disabled={unsat && title==="角色分镜"} aria-pressed={panel===title} title={unsat && title==="角色分镜" ? "请先在编辑器解决时间冲突" : undefined} onClick={()=>open(panel===title?null:title)}><Icon name={icon}/>{title}</button>;
   return <section className="wx-shell" aria-label="校园路线工作区" data-reduced={reduced}>
     <header className="wx-header">
       <strong className="wx-logo"><svg width="36" height="38" viewBox="0 0 38 40" aria-hidden="true">
@@ -361,12 +361,17 @@ function Desk({loginName,onLogout,campus:original}:Props) {
                 <button className="wx-primary" onClick={()=>{view(0);jump(0);}}>回到当前版本</button></>}
               </>}
               {panel==="角色分镜" && <>
-                <p>选择镜头，定位到同一条路线的步行或停留起点。</p>
-                {route.scenes.map(s=><button key={s.start} className="wx-scene" aria-pressed={scene===s}
-                  onClick={()=>seek(s.start)}><img alt="" width="46" height="52"
-                    src={reduced?"/fox.svg?still":s.leg?"/fox.svg?pose=walk#walk":"/fox.svg?pose=idle#idle"}/>
-                  <span>{s.title}<small>{clock(s.from,true)} · {s.leg?"步行":"停留"}</small></span></button>)}
-                <button className="wx-block" onClick={()=>open(null)}>返回当前路线</button>
+                {unsat ? <>
+                  <p role="alert">当前草稿没有可行路线，已关闭预演和分镜。请先返回编辑器解决时间冲突。</p>
+                  <button className="wx-primary" onClick={()=>open("编辑草稿")}>返回编辑草稿</button>
+                </> : <>
+                  <p>选择镜头，定位到同一条路线的步行或停留起点。</p>
+                  {route.scenes.map(s=><button key={s.start} className="wx-scene" aria-pressed={scene===s}
+                    onClick={()=>seek(s.start)}><img alt="" width="46" height="52"
+                      src={reduced?"/fox.svg?still":s.leg?"/fox.svg?pose=walk#walk":"/fox.svg?pose=idle#idle"}/>
+                    <span>{s.title}<small>{clock(s.from,true)} · {s.leg?"步行":"停留"}</small></span></button>)}
+                  <button className="wx-block" onClick={()=>open(null)}>返回当前路线</button>
+                </>}
               </>}
               {(panel==="编辑草稿"||panel==="中途重排") && <Editor campus={campus} current={editable} midway={panel==="中途重排"||editable.midway||!!index.feedback}
                 memory={memory} note={note} refresh={setCampus} cancel={async()=>{
