@@ -182,6 +182,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const opener = useRef<HTMLElement | null>(null);
   const home = useRef<HTMLButtonElement>(null);
   const writable = useRef(true);
+  writable.current=!historical;
   const total = typeof route === "string" ? 0 : route.total;
   const results = places.filter(p=>[p.name,...p.aliases].some(s=>s.toLowerCase().includes(query.trim().toLowerCase())));
 
