@@ -9,7 +9,7 @@ XINGXV 是为桌面浏览器设计的单日步行规划器。目标是让用户�
 安装 Docker 和 Compose v2。首次构建需联网获取镜像与依赖，无需单独安装 Node、Python、数据库或配置模型密钥。有仓库读取权限的用户可以执行以下命令。
 
 ```sh
-git clone https://github.com/jkw-33/XINGXV.git
+git clone --branch feature/campus-snapshots https://github.com/jkw-33/XINGXV.git
 cd XINGXV
 docker compose up -d --build
 docker compose ps
@@ -35,23 +35,39 @@ docker compose ps
 - 详细规则分为[空间](docs/spec/space.md)、[规划器](docs/spec/planner.md)、[数据与事务](docs/spec/database.md)、[接口](docs/spec/api.md)。
 - 参与开发前先读[协作约定](AGENTS.md)。
 
-## 后续交付目标
+## 数据与模型边界
 
 每套部署独立保存账户与数据。同一套部署内可以注册多个账户，共用校园，私人行程与记忆按账户隔离。模型配置可选，真实行程可能随用户发起的 AI 请求发送给所配置的服务。纯手动规划无需模型。
 
 ## 模型配置
 
-模型服务统一使用硅基流动的 OpenAI 兼容接口。复制 `.env.example` 为 `.env`，只填写 `SILICONFLOW_API_KEY` 即可。默认模型已经写入配置，分别是 `deepseek-ai/DeepSeek-V4-Flash` 和 `Qwen/Qwen3-Embedding-8B`，向量维度为 4096。`.env` 不会提交到 Git。配置检查只读取元数据，不会调用模型。检查配置请用 `docker compose config -q`，完整配置会展开密钥。工作台只有在对话或语义检索中得到本次明确同意时才调用模型，手动规划和无密钥流程保持可用。
+模型服务统一使用硅基流动的 OpenAI 兼容接口。复制 `.env.example` 为 `.env`，只填写 `SILICONFLOW_API_KEY` 即可。默认模型已经写入配置，分别是 `deepseek-ai/DeepSeek-V4-Flash` 和 `Qwen/Qwen3-Embedding-8B`，向量维度为 4096。`.env` 不会提交到 Git。配置检查只读取元数据，不会调用模型。检查配置请用 `docker compose config -q`，完整配置会展开密钥。工作台只有在对话、向量生成或语义检索中得到本次明确同意时才调用模型，手动规划和无密钥流程保持可用。
 
-## M8 集成验收
+## 试用校园行程
 
-后端回归使用临时 pgvector 数据库完成，`python -m pytest backend -q --tb=short` 为 133 passed。无密钥部署检查覆盖 09:59 时间冲突、09:58 可行路线、进度反馈、重排、历史只读和账户隔离。已配置模型路径使用 `backend/tests/compose/model_fixture.py` 提供的本地合成 OpenAI 服务，覆盖意图提案、记忆向量、非字面语义命中和负控过滤，不会访问外部模型或产生费用。
+1. 注册并进入工作台。初始地图是示例。打开「对话」，输入“09:59 出发，午饭去一食堂，不取件”。点击「本地解析」，逐项勾选差异，采纳到编辑器。保存草稿后仍需点击「确认并规划」。
+2. 09:59 从北门出发赶不上 10:00 的课。把出发时间改为 09:58，重新保存并确认。预演只模拟步行和停留，不会记录实际到达。
+3. 在「个人记忆」新建午饭地点候选，单独确认后采纳到草稿。文字偏好可检索，目前仅午饭地点偏好能改变模板行程。删除记忆会清理可检索副本，已生成的历史路线仍可回看。
+4. 点击「中途重排」，核实下课位置和时间，确认已完成课程。复核剩余安排并再次确认，历史中会保留同一计划的旧版本。
+
+当前桌面端以校园日模板为限，固定课程为 10:00 至 11:30，午饭和可选取件在 13:00 前结束。通用十项编辑、分时道路求解与完整的自然语言理解尚未提供。模板以外的手动事项可通过[草稿 API](docs/spec/api.md)提交。服务端支持最多十项。模型供应商在同一模型 ID 下更换版本时，可设置 `XINGXV_EMBEDDING_VERSION`，重新生成需要检索的向量。
+
+## 复核集成环境
+
+测试使用合成账户。准备宿主机 Python 3.12 和 `backend/requirements.txt` 中的依赖。以下为 POSIX shell 示例，使用独立项目、空环境文件和未占用的端口，清理命令仅用于本次创建的测试卷。
 
 ```sh
-python backend/tests/compose/check_manual.py 8080
-XINGXV_PORT=18085 docker compose -p xingxv-model-check -f compose.yaml -f backend/tests/compose/models.yaml up -d --build
+export SILICONFLOW_API_KEY=''
+XINGXV_PORT=18084 docker compose --env-file /dev/null -p check-a up -d --build
+XINGXV_PORT=18086 docker compose --env-file /dev/null -p check-b up -d --build
+XINGXV_PORT=18085 docker compose --env-file /dev/null -p check-model -f compose.yaml -f backend/tests/compose/models.yaml up -d --build
+# 等各实例 /api/v1/health 返回 ok
+python backend/tests/compose/check_accounts.py 18084
+python backend/tests/compose/check_manual.py 18084 18086
 python backend/tests/compose/check_models.py 18085
-docker compose -p xingxv-model-check down -v --remove-orphans
+docker compose --env-file /dev/null -p check-model -f compose.yaml -f backend/tests/compose/models.yaml down -v
+docker compose --env-file /dev/null -p check-a down -v
+docker compose --env-file /dev/null -p check-b down -v
 ```
 
-正式入口沿用珊迪审定的 V6 工作台。对话提案逐项采纳到编辑器，记忆分待确认和有效记录，停用与删除需要二次确认，历史版本保持只读。CI 会在 PostgreSQL 服务中执行完整迁移并使用一次性受限 API 账户回归。
+模型测试覆盖文件需要 Compose 2.23.1 或以上。API 只能访问隔离网络中的模拟服务，验证 SDK 请求格式、提案复核、语义召回、偏好采纳、删除和旧版回看。该测试不能证明真实供应商可用或模型效果。Windows PowerShell 可将 `/dev/null` 替换为 `NUL`，并在启动前用 `$env:XINGXV_PORT='18084'` 等设置端口。

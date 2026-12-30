@@ -48,23 +48,30 @@ export default function Conversation({campus,draft,requests,adopt}:{
   const [message,setMessage]=useState("");
   const [consent,setConsent]=useState(false);
   const [result,setResult]=useState<Intent>();
+  const [resultDraftKey,setResultDraftKey]=useState("");
   const [checked,setChecked]=useState<number[]>([]);
   const [error,setError]=useState("");
   const [pending,setPending]=useState(false);
   const active=useRef<AbortController|null>(null);
+  const draftKey=JSON.stringify([draft.day,draft.start,draft.lunch,draft.minutes,draft.parcel,draft.note,draft.midway,draft.memoryId]);
+  const latestDraftKey=useRef(draftKey);
+  useEffect(()=>{latestDraftKey.current=draftKey;},[draftKey]);
   useEffect(()=>()=>active.current?.abort(),[]);
   async function submit() {
     if (active.current || !message.trim()) return;
     const controller=new AbortController();
     active.current=controller;
-    setPending(true);setResult(undefined);setError("");setChecked([]);setConsent(false);
+    const requestDraftKey=draftKey;
+    setPending(true);setResult(undefined);setResultDraftKey("");setError("");setChecked([]);setConsent(false);
     try {
       const data=await requests.intent(message.trim(),saved,consent,controller.signal);
       if (controller.signal.aborted) return;
-      if (data.snapshot_id!==campus.snapshot.snapshot_id || data.draft?.draft_id!==saved?.draft_id ||
+      if (requestDraftKey!==latestDraftKey.current) {
+        setError("草稿已被手动编辑，请基于当前草稿重新解析。");
+      } else if (data.snapshot_id!==campus.snapshot.snapshot_id || data.draft?.draft_id!==saved?.draft_id ||
           data.draft?.version!==saved?.version) {
         setError("草稿或快照已变化，请刷新后重新解析。");
-      } else setResult(data);
+      } else { setResult(data); setResultDraftKey(requestDraftKey); }
     } catch (e) {
       if (!controller.signal.aborted) setError(failure(e));
     } finally {
@@ -73,9 +80,11 @@ export default function Conversation({campus,draft,requests,adopt}:{
     }
   }
   const edits=result?.proposals.map(p=>review(p,draft,campus.places)) ?? [];
+  const staleResult=!!result && resultDraftKey!==draftKey;
   const candidates=result?.entities.flatMap(e=>e.candidates??[]).map(c=>
     campus.places.find(p=>p.place_id===c.location_id)?.name).filter(Boolean);
   function accept() {
+    if (staleResult) return;
     const next={...draft};
     edits.forEach((edit,i)=>{if (checked.includes(i) && typeof edit!=="string") Object.assign(next,edit.patch);});
     adopt(next);
@@ -94,6 +103,7 @@ export default function Conversation({campus,draft,requests,adopt}:{
       {pending?"正在解析…":consent?"发送至硅基流动":error?"本地重试":"本地解析"}</button>
     {error && <p role="alert">{error}</p>}
     {result && <>
+      {staleResult && <p role="alert">草稿已手动变化，这份提案已过期。请重新解析后再复核。</p>}
       {candidates?.length ? <p>地点候选 · {candidates.join("、")}</p>:null}
       {result.missing_fields.length>0 && <p className="wx-callout">请补充或核对 {result.missing_fields.map(k=>missing[k]??k).join("、")}</p>}
       <h3>{edits.length ? "逐项复核" : "没有可采纳的变更"}</h3>
@@ -107,7 +117,7 @@ export default function Conversation({campus,draft,requests,adopt}:{
         <small>{result.proposals[i].reason}</small>
       </div>)}
       <p>采纳后只修改编辑器，仍需手动保存和确认。</p>
-      <button className="wx-primary" disabled={!checked.length} onClick={accept}>采纳所选到草稿</button>
+      <button className="wx-primary" disabled={!checked.length||staleResult} onClick={accept}>采纳所选到草稿</button>
     </>}
     <button onClick={()=>adopt(draft)}>手动编辑草稿</button>
   </>;

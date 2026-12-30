@@ -21,7 +21,9 @@ export function workspaceRequests(account:string) {
     return apiFetch<T>(path,{
       headers:{"X-XINGXV-Account":account},
       ...(body ? {method,body:JSON.stringify(body)} : {}),
-      signal:signal ? AbortSignal.any([signal,AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000),
+      // Let apiFetch choose the endpoint timeout. Model-backed intent and
+      // semantic-search calls need its longer model timeout.
+      ...(signal ? {signal} : {}),
     });
   }
   // Retain a write's id after uncertain delivery. Never reuse it for a different account or payload.
@@ -31,10 +33,14 @@ export function workspaceRequests(account:string) {
     const operation_id=retries.get(key) ?? crypto.randomUUID();
     retries.set(key,operation_id);
     try {
-      await request(path,{operation_id,...data},method);
+      // Derive the unique note key from its operation, including on replay.
+      const payload = "memory_type" in data && data.memory_type==="note"
+        ? {...data,entity_key:"note-"+operation_id} : data;
+      await request(path,{operation_id,...payload},method);
       retries.delete(key);
     } catch (e) {
-      if (e instanceof ApiError && e.status>0 && e.status!==408 && e.code!=="operation_in_progress") retries.delete(key);
+      if (e instanceof ApiError && e.status>=400 && e.status<500 && e.status!==408 &&
+          e.code!=="operation_in_progress") retries.delete(key);
       throw e;
     }
   }
@@ -56,7 +62,7 @@ export function workspaceRequests(account:string) {
     create(place_id:string,text:string) {
       return write("/memory-candidates",place_id
         ? {entity_key:"lunch",memory_type:"place_preference",value:{place_id}}
-        : {entity_key:"note-"+crypto.randomUUID(),memory_type:"note",value:{text}});
+        : {memory_type:"note",value:{text}});
     },
     decide(item:Memory|Candidate,action:Action) {
       if ("candidate_id" in item) return write("/memory-candidates/"+encodeURIComponent(item.candidate_id)+"/"+action,

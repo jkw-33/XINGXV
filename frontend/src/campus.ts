@@ -1,4 +1,4 @@
-import { api, apiFetch } from "./api";
+import { api, apiFetch, ApiError } from "./api";
 import { clock, type Draft, type Place, type Route, type Point } from "./Route";
 
 type Location = { location_id:string; name:string; aliases:string[]; arrival_node:string };
@@ -33,18 +33,39 @@ export type Campus = {
   model:string;
 };
 
-function scoped<T>(account:string, path:string, body?:object, method="POST") {
-  return apiFetch<T>(path, {
-    headers:{"X-XINGXV-Account":account},
-    ...(body ? {method, body:JSON.stringify({operation_id:crypto.randomUUID(), ...body})} : {}),
-  });
+function scoped<T>(account:string, path:string) {
+  return apiFetch<T>(path, {headers:{"X-XINGXV-Account":account}});
+}
+
+// A dropped response can follow a committed transaction. Keep the ID for an
+// identical retry within this workspace, never persist draft data in storage.
+const retries = new WeakMap<Campus | Saved, Map<string,string>>();
+async function write<T>(owner:Campus | Saved, account:string, path:string, body:object, method="POST") {
+  const keys = retries.get(owner) ?? new Map<string,string>();
+  retries.set(owner,keys);
+  const key = JSON.stringify([account,path,method,body]);
+  const operation_id = keys.get(key) ?? crypto.randomUUID();
+  keys.set(key,operation_id);
+  try {
+    const result = await apiFetch<T>(path, {
+      headers:{"X-XINGXV-Account":account}, method, body:JSON.stringify({operation_id,...body}),
+    });
+    keys.delete(key);
+    return result;
+  } catch (e) {
+    if (e instanceof ApiError && e.status>=400 && e.status<500 && e.status!==408) keys.delete(key);
+    throw e;
+  }
 }
 
 export function fields(source:Document, places:Place[]): Draft {
   const {content:c} = source;
   const lunch = c.tasks.find(t=>t.task_id==="lunch");
   const meal = places.find(p=>p.place_id===lunch?.location_id);
-  if (!lunch || !meal) throw new Error("当前草稿不符合校园午餐模板");
+  if (!lunch || !meal || !c.day || c.earliest_start==null || !lunch.duration_seconds ||
+      c.tasks.some(t=>!["class","lunch","parcel"].includes(t.task_id))) {
+    throw new Error("此草稿超出校园午餐模板范围，请通过草稿 API 查看或修改。");
+  }
   return {memoryId:source.memory_impact?.[0]?.memory_id,day:c.day, start:clock(c.earliest_start), midway:c.start==="main-teaching-building",
     lunch:meal.name, minutes:lunch.duration_seconds/60,
     parcel:c.tasks.some(t=>t.task_id==="parcel"), note:source.title ?? ""};
@@ -116,6 +137,18 @@ export async function loadCampus(account:string):Promise<Campus> {
   });
   const config = await api.modelConfig().catch(()=>null);
   const model = config?.configured ? config.chat_model : config ? "未配置" : "暂不可用";
+  // Validate before mounting Desk so an incomplete API-created draft can be
+  // reported by the connection screen instead of crashing React during render.
+  if (index.draft) fields(index.draft,places);
+  const binding = index.draft?.memory_impact?.[0];
+  if (index.draft && binding) {
+    // A deleted/disabled preference stays in the frozen plan, but must not
+    // be resubmitted as an active binding when editing after a reload.
+    const active = await scoped<{items:{memory_id:string}[]}>(account,"/memories");
+    if (!active.items.some(m=>m.memory_id===binding.memory_id)) {
+      index.draft = {...index.draft,memory_impact:[]};
+    }
+  }
   const versions:Version[]=[];
   if (index.plan) {
     const base = "/plans/"+index.plan.plan_id+"/versions/";
@@ -145,24 +178,29 @@ export async function save(campus:Campus, draft:Draft, base:Saved|null) {
   };
   const body = {title:draft.note, content, memory_id:draft.memoryId ?? null};
   const result = base
-    ? await scoped<{draft:Saved}>(campus.account,"/drafts/"+base.draft_id,
+    ? await write<{draft:Saved}>(campus,campus.account,"/drafts/"+base.draft_id,
       {...body,expected_version:base.version},"PATCH")
-    : await scoped<{draft:Saved}>(campus.account,"/drafts",{...body,snapshot_id:campus.snapshot.snapshot_id});
+    : await write<{draft:Saved}>(campus,campus.account,"/drafts",{...body,snapshot_id:campus.snapshot.snapshot_id});
   return result.draft;
 }
 
+const recorded = new WeakMap<Campus,{progress_id:string;current_time:number}>();
 export async function replan(campus:Campus, time:string) {
   const [h,m] = time.split(":").map(Number);
   const base="/plans/"+campus.index.plan!.plan_id;
   const expected_version=campus.versions.at(-1)!.id;
-  const {progress_id}=campus.index.feedback ?? await scoped<{progress_id:string}>(campus.account,base+"/progress",
-    {expected_version,location_id:"main-teaching-building",current_time:h*3600+m*60,completed:["class"]});
-  const response=await scoped<{draft:Saved}>(campus.account,base+"/replan",{expected_version,progress_id});
+  const current_time=h*3600+m*60;
+  const prior=campus.index.feedback ?? recorded.get(campus);
+  if (prior && prior.current_time!==current_time) throw new Error("已记录下课时间，请刷新后继续重排");
+  const {progress_id}=prior ?? await write<{progress_id:string}>(campus,campus.account,base+"/progress",
+    {expected_version,location_id:"main-teaching-building",current_time,completed:["class"]});
+  recorded.set(campus,{progress_id,current_time});
+  const response=await write<{draft:Saved}>(campus,campus.account,base+"/replan",{expected_version,progress_id});
   return response.draft;
 }
 
 export async function confirmSaved(account:string, saved:Saved) {
-  let op = await scoped<Operation>(account,"/drafts/"+saved.draft_id+"/confirm-and-plan",{
+  let op = await write<Operation>(saved,account,"/drafts/"+saved.draft_id+"/confirm-and-plan",{
     expected_version:saved.version,snapshot_id:saved.snapshot_id,input_digest:saved.input_digest,confirmed:true,
   });
   for (let i=0;op.status==="running" && i<24;i++) {

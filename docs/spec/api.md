@@ -19,8 +19,9 @@
 | M4 | GET /plans/{id}/versions、/plans/{id}/versions/{version} | 按原快照读历史，返回路线、解释与风险 |
 | M4 | POST /plans/{id}/progress、/plans/{id}/replan、/plans/{id}/cancel | 记录手动反馈、创建待确认的新草稿版本或取消计划，保留旧版 |
 | M5 | POST /intent | 输入消息、会话和草稿版本，输出意图、实体候选、修改提案、依据、缺项与确认要求，不替用户确认 |
-| M6 | GET /memories、/memory-candidates，POST /memory-candidates | 查询有效偏好、查看或提出候选。当前提供结构化候选，向量召回未接入 |
+| M6 | GET /memories、/memory-candidates，POST /memory-candidates | 查询有效偏好、查看或提出候选 |
 | M6 | POST /memory-candidates/{id}/confirm、/memory-candidates/{id}/reject、/memories/{id}/disable，DELETE /memories/{id} | 个人记忆操作独立确认，绑定目标版本与动作。拒绝候选不产生有效记忆 |
+| M6 | POST /memories/search、/memories/{id}/embed | 按账户搜索或为已确认记忆生成向量 |
 
 ## 校园只读接口
 
@@ -89,6 +90,12 @@
 
 ### M6 记忆候选
 
-候选接口只处理当前账户的结构化记录。`POST /memory-candidates` 需要 `operation_id`、`entity_key`、`memory_type` 和 JSON `value`，可带 `space_id`、`scope` 与 `source`。候选初始为 `pending`，重复同一操作 ID 与请求摘要会返回原候选。`POST /memory-candidates/{id}/confirm` 在一个事务内创建 `active` 记忆、写入接受记录并将候选标记为 `accepted`。`POST /memory-candidates/{id}/reject` 只标记候选为 `rejected`，不创建有效记忆。`POST /memories/{id}/disable` 将记忆设为 `inactive`，`DELETE /memories/{id}` 使用可恢复的 `deleted` 墓碑保留最小历史。所有写操作都需要独立 `operation_id`，不同账户或不同请求不得复用。
+候选接口只处理当前账户的结构化记录。`POST /memory-candidates` 需要 `operation_id`、`entity_key`、`memory_type` 和 JSON `value`，可带 `space_id`、`scope` 与 `source`。候选初始为 `pending`，重复同一操作 ID 与请求摘要会返回原候选。`POST /memory-candidates/{id}/confirm` 在一个事务内创建 `active` 记忆、写入接受记录并将候选标记为 `accepted`。`POST /memory-candidates/{id}/reject` 只标记候选为 `rejected`，不创建有效记忆。`POST /memories/{id}/disable` 将记忆设为 `inactive`，`DELETE /memories/{id}` 清除可检索内容、向量及关联候选和确认记录，仅留不可恢复的 `deleted` 标识。所有写操作都需要独立 `operation_id`，不同账户或不同请求不得复用。
 
-`GET /memories/search` 默认按账户、状态、空间和实体做结构化过滤。工作台使用等价的 `POST /memories/search`，请求体为 `{query, semantic, space_id?, entity_key?, limit?}`，便于把语义检索明确绑定在一次同源交互中。传 `semantic=true` 时，服务只在已配置硅基流动向量模型的情况下发送查询文本，按当前账户的 `memory_embeddings` 做相似度排序。未配置密钥或向量服务失败时保留结构化结果，并在 `vector_search` 返回 `not_configured` 或 `unavailable`。`POST /memories/{id}/embed` 需要 `operation_id`，先在事务外调用 Qwen 向量模型，再在短事务内写入 4096 维向量。记忆内容变化、停用或跨账户访问会拒绝写入。
+`GET /memories/search` 默认按账户、状态、空间和实体做结构化过滤。工作台使用等价的 `POST /memories/search`，请求体为 `{query, semantic, space_id?, entity_key?, limit?}`，便于把语义检索明确绑定在一次同源交互中。传 `semantic=true` 时，服务只在已配置硅基流动向量模型的情况下发送查询文本，将当前账户中匹配字面子串的记录与余弦相似度至少 0.3 的记录合并，字面命中优先，再按相似度、更新时间和 ID 排序。未配置密钥或向量服务失败时保留结构化结果，并在 `vector_search` 返回 `not_configured` 或 `unavailable`。`POST /memories/{id}/embed` 需要 `operation_id`，先在事务外调用 Qwen 向量模型，再在短事务内写入 4096 维向量。记忆内容变化、停用或跨账户访问会拒绝写入。
+
+搜索只返回适用期内的有效记录，`limit` 默认 20，POST 可选 1 至 50。查询返回 `lexical_match` 和可空的 `similarity`。向量须匹配提供方、模型 ID、版本、维度、内容版本、端点摘要和生成格式。旧客户端发起语义 GET 也必须携带同源信息和 `X-XINGXV-Request`。推荐使用 POST，避免查询进入 URL。
+
+候选确认可附带 `content_sha256`，同范围已有偏好时返回 409。用户明确同意替换后可传 `replace_memory_id` 和原偏好的 `expected_version`，在同一事务中停用旧偏好。停用和删除也可传 `expected_version`。
+
+校园模板草稿创建和修改接受顶层 `memory_id`，仅用于当前账户、适用范围与日期内的 `lunch` 地点偏好。传 null 解除绑定，省略时保持尚未更改的绑定。确认前及计算结束时均复核有效性。计划详情的 `memory_impact` 保留当时采用的地点与内容版本，`source_status` 反映当前状态。删除不会改写历史路线。

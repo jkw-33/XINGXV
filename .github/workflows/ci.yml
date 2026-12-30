@@ -84,12 +84,19 @@ jobs:
           python-version: '3.12'
       - name: Install HTTP client
         run: python -m pip install httpx==0.28.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Check account isolation and manual planning
         run: |
           docker compose -p manual up -d --build
           curl --retry 20 --retry-all-errors --retry-delay 1 --max-time 5 -fsS http://127.0.0.1:8080/api/v1/health
           python backend/tests/compose/check_accounts.py 8080
           python backend/tests/compose/check_manual.py 8080
+      - name: Check desktop workflow in Chrome
+        run: |
+          npm ci --prefix frontend --no-audit --no-fund
+          npm --prefix frontend run test:desktop -- 8080
       - name: Check offline model review, memory and planning
         run: |
           XINGXV_PORT=18085 docker compose -p offline -f compose.yaml -f backend/tests/compose/models.yaml up -d --build

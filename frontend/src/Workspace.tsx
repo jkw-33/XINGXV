@@ -9,9 +9,8 @@ import Memories from "./Memories";
 import "./styles.css";
 
 type Props = { loginName: string; onLogout: () => void; campus: Campus };
-type Panel = "个人记忆" | "历史版本" | "角色分镜" | "查找地点" | "节点详情" | "编辑草稿" | "中途重排" | "估算依据";
+type Panel = "个人记忆" | "历史版本" | "角色分镜" | "查找地点" | "节点详情" | "编辑草稿" | "中途重排" | "新建行程" | "估算依据";
 
-type Memory = { text: string; linked: boolean };
 const paths = {
   map: "M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16M15 5v16",
   memory: "M12 21C-9 7 7-2 12 6C17-2 33 7 12 21Z",
@@ -56,33 +55,38 @@ function Details({route, place, seek}: {route:Route; place:Place; seek:(time:num
   </>;
 }
 
-function Editor({campus,current,midway,memory,note,apply,refresh,cancel}: {
-  campus:Campus; current:Draft; midway:boolean; memory:Memory; note:string;
+function Editor({campus,current,midway,newTrip,note,apply,refresh,cancel,onDraftChange,canWrite}: {
+  campus:Campus; current:Draft; midway:boolean; note:string;
+  newTrip?:boolean;
   apply:(next:Campus)=>void; refresh:(next:Campus)=>void; cancel:()=>void;
+  onDraftChange?:(next:Draft)=>void;
+  canWrite?:()=>boolean;
 }) {
   const {places,index,account} = campus;
-  const [saved,setSaved] = useState(index.draft);
+  const [saved,setSaved] = useState<Saved|null>(()=>newTrip ? null : index.draft);
   const [pending,setPending] = useState(false);
   const [error,setError] = useState("");
   const [review,setReview] = useState<Saved>();
-  const [locked,lock] = useState(current.midway || !!index.feedback);
+  const [locked,lock] = useState(!newTrip && (current.midway || !!index.feedback));
   const [confirmed,confirm] = useState(false);
   const [draft,set] = useState<Draft>(() => ({...current,
-    midway, start:index.feedback && !current.midway ? clock(index.feedback.current_time) :
+    midway, start:!newTrip && index.feedback && !current.midway ? clock(index.feedback.current_time) :
       midway===current.midway?current.start:midway?"11:30":initial.start,
     note:note.trim() || current.note,
   }));
   const update = (change: Partial<Draft>) => {
     if (Object.hasOwn(change, "lunch") && change.lunch !== draft.lunch) change.memoryId = undefined;
-    set({...draft,...change});setReview(undefined);setError("");
+    const next={...draft,...change};
+    set(next);onDraftChange?.(next);setReview(undefined);setError("");
   };
   async function submit() {
-    if (pending) return;
+    if (pending || canWrite && !canWrite()) return;
     setPending(true);
     setError("");
     try {
       if (review) {
         await confirmSaved(account,review);
+        if (canWrite && !canWrite()) return;
         apply(await loadCampus(account));
         return;
       }
@@ -93,6 +97,7 @@ function Editor({campus,current,midway,memory,note,apply,refresh,cancel}: {
         lock(true);
       }
       const document=await save(campus,draft,base);
+      if (canWrite && !canWrite()) return;
       setSaved(document);
       set(fields(document,places));
       setReview(document);
@@ -118,7 +123,7 @@ function Editor({campus,current,midway,memory,note,apply,refresh,cancel}: {
       onChange={e=>confirm(e.target.checked)}/>确认已完成上课并位于主教学楼</label>}
     <label>行程备注<textarea rows={2} maxLength={200} value={draft.note} onChange={e=>update({note:e.target.value})}/></label>
     </fieldset>
-    {memory.linked && <p>本页偏好 · {memory.text}（不参与规划）</p>}
+    {draft.memoryId && <p>已采纳午饭地点偏好 · {draft.lunch}，手动更改地点可解除关联。</p>}
     <h4>变更预览</h4>
     <Changes before={current} after={draft}/>
     <p>午饭必做，11:30 后开始，13:00 前结束。{draft.parcel && "取件收益 1，可在时间不足时舍弃。"}</p>
@@ -144,8 +149,12 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const [viewed,view] = useState(0);
   const latest = versions.at(-1);
   const current = versions.find(v=>v.id===viewed) ?? latest ?? {id:0,draft:initial,route:null};
+  const historical = !!latest && current.id !== latest.id;
   const previous = versions.find(v=>v.id===compare) ?? versions.at(-2) ?? current;
-  const editable = draftOverride ?? (index.draft ? fields(index.draft,places) : initial);
+  const [detachedMemoryIds,setDetachedMemoryIds] = useState<Set<string>>(()=>new Set());
+  const baseEditable = draftOverride ?? (index.draft ? fields(index.draft,places) : initial);
+  const editable = baseEditable.memoryId && detachedMemoryIds.has(baseEditable.memoryId)
+    ? {...baseEditable,memoryId:undefined} : baseEditable;
   const requests = useMemo(() => workspaceRequests(campus.account), [campus.account]);
   const unsat = !!current.id && !current.route;
   const route = useMemo(()=>{
@@ -160,8 +169,6 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const [collapsed,collapse] = useState(false);
   const [talk,setTalk] = useState(false);
   const [note,setNote] = useState("");
-  const [memory,setMemory] = useState<Memory>({text:"午饭偏好室内座位",linked:false});
-  const [editing,editMemory] = useState(memory);
   const [query,search] = useState("");
   const [place,select] = useState<Place>();
   const [time,setTime] = useState(0);
@@ -174,24 +181,40 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const inspector = useRef<HTMLElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const home = useRef<HTMLButtonElement>(null);
+  const writable = useRef(true);
   const total = typeof route === "string" ? 0 : route.total;
   const results = places.filter(p=>[p.name,...p.aliases].some(s=>s.toLowerCase().includes(query.trim().toLowerCase())));
 
   const seek = useCallback((value:number) => {play(false);setTime(value);},[]);
   const open = useCallback((next:Panel | null) => {
+    if (historical && (next==="个人记忆" || next==="编辑草稿" || next==="中途重排" || next==="新建行程")) return;
     play(false);
     if (next && !inspector.current?.contains(document.activeElement)) opener.current = document.activeElement as HTMLElement;
     setPanel(next);
     if (next!=="节点详情") select(undefined);
     if (next==="查找地点") search("");
     if (!next) (opener.current?.isConnected ? opener.current : home.current)?.focus();
-  },[]);
+  },[historical]);
   const focusPlace = useCallback((p:Place) => {select(p);open("节点详情");},[open]);
   function jump(cue:number) {open(null);seek(cue);}
   function change(next:Campus) {
-    setCampus(next); setDraftOverride(undefined); view(0); setCompare(0);
+    setCampus(next); setDraftOverride(undefined); setDetachedMemoryIds(new Set()); view(0); setCompare(0);
     setNote("");setTalk(false);collapse(false);
     jump(0);
+  }
+  function adoptMemory(next:Draft) {
+    if (historical) return;
+    setDraftOverride(next);
+    setNote(next.note);
+    setTalk(false);
+    setPanel("编辑草稿");
+  }
+  function detachMemory(id:string) {
+    if (historical) return;
+    setDetachedMemoryIds(previous => {
+      const next=new Set(previous); next.add(id); return next;
+    });
+    setDraftOverride(previous => previous?.memoryId===id ? {...previous,memoryId:undefined} : previous);
   }
   const togglePlay = useCallback(() => {
     if (!total) return;
@@ -232,6 +255,10 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   },[playing,speed,total,reduced]);
   useEffect(()=>{if(time>=total) play(false);},[time,total,unsat]);
   useEffect(()=>{
+    writable.current=!historical;
+    if (historical) { setPanel(null); setTalk(false); setDraftOverride(undefined); play(false); }
+  },[historical]);
+  useEffect(()=>{
     function key(e:KeyboardEvent) {
       if (e.key==="Escape" && panel) {open(null);return;}
       if (e.altKey||e.ctrlKey||e.metaKey||e.target instanceof HTMLInputElement ||
@@ -257,7 +284,10 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const last = route.stops.at(-1)!;
 
   const nav = (title:Panel,icon:keyof typeof paths) =>
-    <button disabled={unsat && title==="角色分镜"} aria-pressed={panel===title} title={unsat && title==="角色分镜" ? "请先在编辑器解决时间冲突" : undefined} onClick={()=>open(panel===title?null:title)}><Icon name={icon}/>{title}</button>;
+    <button disabled={(unsat && title==="角色分镜") || (historical && title==="个人记忆")}
+      aria-pressed={panel===title}
+      title={historical && title==="个人记忆" ? "历史版本只读，请回到当前版本" : unsat && title==="角色分镜" ? "请先在编辑器解决时间冲突" : undefined}
+      onClick={()=>open(panel===title?null:title)}><Icon name={icon}/>{title}</button>;
   return <section className="wx-shell" aria-label="校园路线工作区" data-reduced={reduced}>
     <header className="wx-header">
       <strong className="wx-logo"><svg width="36" height="38" viewBox="0 0 38 40" aria-hidden="true">
@@ -282,7 +312,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
         {!collapsed && <>
           <div className="wx-pair wx-switch">
             <button aria-pressed={!talk} onClick={()=>setTalk(false)}>行程</button>
-            <button aria-pressed={talk} onClick={()=>setTalk(true)}>对话</button>
+            <button disabled={historical} aria-pressed={talk} onClick={()=>setTalk(true)}>对话</button>
           </div>
           <div className="wx-list">
             {talk ? <>
@@ -307,15 +337,16 @@ function Desk({loginName,onLogout,campus:original}:Props) {
               <Timeline route={route} scene={scene} onStop={(i,cue)=>{seek(cue);focusPlace(route.stops[i].place);}}/>
               {current.draft.parcel && !route.stops.some(s=>s.place.place_id==="parcel-station") && <p>时间不足，未安排可选取件。</p>}
               </>}
-              {memory.linked && <p>关联记忆 · {memory.text}</p>}
+              {editable.memoryId && <p>关联记忆 · 午饭地点偏好</p>}
               {current.draft.note && <p>备注 · {current.draft.note}</p>}
             </>}
           </div>
           {current.id && current!==latest ? <button onClick={()=>{view(0);jump(0);}}>回到当前版本</button> :
             index.draft?.status==="editing" && <button onClick={()=>open("编辑草稿")}>继续草稿 V{index.draft.version}</button>}
+          <button disabled={historical} onClick={()=>open("新建行程")}>新建行程</button>
           <div className="wx-pair wx-actions">
-            <button onClick={()=>open("编辑草稿")}><Icon name="edit"/>编辑草稿</button>
-            <button className="wx-primary" disabled={!latest?.route||editable.midway||index.draft?.status!=="confirmed"} onClick={()=>open("中途重排")}><Icon name="swap"/>中途重排</button>
+            <button disabled={historical} onClick={()=>open("编辑草稿")}><Icon name="edit"/>编辑草稿</button>
+            <button className="wx-primary" disabled={historical||!latest?.route||editable.midway||index.draft?.status!=="confirmed"} onClick={()=>open("中途重排")}><Icon name="swap"/>中途重排</button>
           </div>
         </>}
       </aside>
@@ -348,8 +379,8 @@ function Desk({loginName,onLogout,campus:original}:Props) {
                 {route.stops.map(s=>s.leg && <p key={s.place.place_id}>至 {s.place.name}　{meters(s.leg.mm)} · {s.leg.seconds} 秒</p>)}
                 <p>预演压缩步行与停留时长，时间轴显示估算时刻。关联备注不影响路程。</p>
               </>}
-              {panel==="个人记忆" && <Memories requests={requests} places={places} draft={editable}
-                adopt={next=>setDraftOverride(next)} detach={id=>setDraftOverride(old=>old?.memoryId===id?{...old,memoryId:undefined}:old)} lock={()=>{}}/>}
+              {panel==="个人记忆" && !historical && <Memories requests={requests} places={places} draft={editable}
+                adopt={adoptMemory} detach={detachMemory} lock={()=>{}}/>}
               {panel==="历史版本" && <>
                 <p>{latest?"最新 V"+latest.id+" · 最近 20 版":"暂无已确认计划"}</p>
                 {versions.slice().reverse().map(v=><button key={v.id} className="wx-result" aria-pressed={previous===v}
@@ -373,9 +404,13 @@ function Desk({loginName,onLogout,campus:original}:Props) {
                   <button className="wx-block" onClick={()=>open(null)}>返回当前路线</button>
                 </>}
               </>}
-              {(panel==="编辑草稿"||panel==="中途重排") && <Editor campus={campus} current={editable} midway={panel==="中途重排"||editable.midway||!!index.feedback}
-                memory={memory} note={note} refresh={setCampus} cancel={async()=>{
-                  try {setCampus(await loadCampus(campus.account));jump(0);}
+              {(panel==="编辑草稿"||panel==="中途重排"||panel==="新建行程") && !historical && <Editor campus={campus}
+                current={panel==="新建行程"?initial:editable} midway={panel==="中途重排"||(panel!=="新建行程"&&(editable.midway||!!index.feedback))} newTrip={panel==="新建行程"}
+                note={panel==="新建行程"?"":note}
+                onDraftChange={panel==="新建行程"||panel==="中途重排"?undefined:next=>{setDraftOverride(next);setNote(next.note);}}
+                canWrite={()=>writable.current}
+                refresh={next=>{setCampus(next);setDraftOverride(undefined);setNote("");}} cancel={async()=>{
+                  try {setDraftOverride(undefined);setCampus(await loadCampus(campus.account));jump(0);}
                   catch {open(null);}
                 }} apply={change}/>}
             </div>

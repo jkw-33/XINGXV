@@ -23,6 +23,7 @@ export default function Memories({requests,places,draft,adopt,detach,lock}:{
   const [retry,setRetry]=useState<"list"|"search"|"write">();
   const [decision,choose]=useState<Selection>();
   const active=useRef<AbortController|null>(null);
+  const lastWrite=useRef<()=>void>(()=>{});
   const status=useRef<HTMLDivElement>(null);
   const canteens=places.filter(p=>/^canteen-[123]$/.test(p.place_id)).sort((a,b)=>a.place_id.localeCompare(b.place_id));
   const target=(m:Memory|Candidate)=> m.entity_key==="lunch" && m.memory_type==="place_preference" &&
@@ -68,6 +69,7 @@ export default function Memories({requests,places,draft,adopt,detach,lock}:{
     });
   }
   function mutate(item?:Candidate|Memory,action?:Action) {
+    lastWrite.current=()=>mutate(item,action);
     void run("write",async signal=>{
       if (item && action) await requests.decide(item,action);
       else await requests.create(meal,note.trim());
@@ -86,7 +88,7 @@ export default function Memories({requests,places,draft,adopt,detach,lock}:{
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
       {retry==="list" && <button onClick={()=>run("list",refresh)}>重新加载</button>}
-      {retry==="write" && <small>请核对当前记录，再重试原操作。</small>}
+      {retry==="write" && <button onClick={()=>lastWrite.current()}>重试原操作</button>}
     </div>
     <form className="wx-stack" onSubmit={e=>{e.preventDefault();search();}}>
       <label>搜索有效记忆<input type="search" maxLength={500} value={query} placeholder="输入关键词"
