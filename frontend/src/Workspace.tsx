@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import CampusMap from "./CampusMap";
+import { api, type ModelConfig } from "./api";
 import { buildRoute, clock, duration, initial, meals, meters, sample, Timeline,
   type Draft, type Place, type Route } from "./Route";
 import { archiveDraft, confirmSaved, fields, loadCampus, replan, restoreDraft, save, type Campus, type Saved } from "./campus";
@@ -9,7 +10,7 @@ import Memories from "./Memories";
 import "./styles.css";
 
 type Props = { loginName: string; onLogout: () => void; campus: Campus };
-type Panel = "个人记忆" | "历史版本" | "角色分镜" | "查找地点" | "节点详情" | "编辑草稿" | "中途重排" | "新建行程" | "估算依据" | "草稿检查器" | "数据与隐私" | "连接状态";
+type Panel = "个人记忆" | "历史版本" | "角色分镜" | "查找地点" | "节点详情" | "编辑草稿" | "中途重排" | "新建行程" | "估算依据" | "草稿检查器" | "数据与隐私" | "连接状态" | "模型设置";
 
 const paths = {
   map: "M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16M15 5v16",
@@ -20,6 +21,7 @@ const paths = {
   search: "M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14zm5 12 6 6",
   play: "M6 4l13 8-13 8z", pause: "M7 5v14M17 5v14",
   swap: "M3 11a9 9 0 0 1 16-5l2 3M21 3v6h-6M21 13a9 9 0 0 1-16 5l-2-3M3 21v-6h6",
+  settings: "M12 3v2M12 19v2M3 12h2M19 12h2M5.64 5.64l1.41 1.41M16.95 16.95l1.41 1.41M18.36 5.64l-1.41 1.41M7.05 16.95l-1.41 1.41M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
 };
 function Icon({name}: {name:keyof typeof paths}) {
   return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor"
@@ -208,6 +210,48 @@ function M9Panel({campus,refresh,connection,setConnection}: {campus:Campus; refr
   </div>;
 }
 
+function ModelSettings() {
+  const [config,setConfig] = useState<ModelConfig>();
+  const [loading,setLoading] = useState(true);
+  const [error,setError] = useState("");
+  const load = useCallback(async (signal?:AbortSignal) => {
+    setLoading(true); setError("");
+    try { setConfig(await api.modelConfig(signal)); }
+    catch (e) { if (!(e instanceof DOMException && e.name === "AbortError")) setError(e instanceof Error ? e.message : "模型状态暂不可用"); }
+    finally { if (!signal?.aborted) setLoading(false); }
+  },[]);
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  },[load]);
+  const configured = !!config?.configured;
+  return <div className="wx-model-settings">
+    <div className="wx-model-status" data-state={loading ? "loading" : error ? "error" : configured ? "connected" : "local"} role="status">
+      <span className="wx-model-dot" aria-hidden="true" />
+      <div><strong>{loading ? "正在读取模型状态" : error ? "模型状态暂不可用" : configured ? "模型服务已连接" : "默认本地解析"}</strong>
+        <small>{configured ? "仅在你打开一次性外发开关后使用模型" : "未配置模型，消息留在本地完成解析"}</small></div>
+    </div>
+    <div className="wx-model-section">
+      <h3>模型设置</h3>
+      <p>这里展示当前工作台可用的模型信息。模型密钥不会显示，也不会由此页面收集。</p>
+      <dl className="wx-model-details">
+        <div><dt>连接状态</dt><dd>{loading ? "读取中" : error ? "检查失败" : configured ? "已配置" : "未配置"}</dd></div>
+        <div><dt>服务提供方</dt><dd>{config?.provider ?? "—"}</dd></div>
+        <div><dt>对话模型</dt><dd>{configured ? config?.chat_model : "未启用"}</dd></div>
+        <div><dt>向量模型</dt><dd>{configured ? config?.embedding_model : "未启用"}</dd></div>
+        <div><dt>向量维度</dt><dd>{configured ? config?.embedding_dimensions : "—"}</dd></div>
+      </dl>
+      <button onClick={() => void load()} disabled={loading}>{loading ? "读取中…" : "刷新连接状态"}</button>
+    </div>
+    <div className="wx-model-section wx-model-note">
+      <h3>默认解析与安全</h3>
+      <p>未配置模型时，对话始终使用默认本地解析，不会要求你理解模型细节。打开对话页的一次性外发开关后，当前消息和必要的草稿摘要才会发送到已配置的模型服务。</p>
+      <p>模型配置入口由部署环境提供。请在服务端完成配置后刷新本页，前端不会保存或展示访问密钥。</p>
+    </div>
+  </div>;
+}
+
 export default function Workspace(props: Props) {
   // Reset all ephemeral state on account or campus changes.
   return <Desk key={JSON.stringify([props.loginName,props.campus.places])} {...props}/>;
@@ -378,7 +422,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
         <circle cx="32" cy="6" r="4.6" fill="#fc8348" stroke="white" strokeWidth="2"/></svg>XINGXV</strong>
       <button ref={home} aria-pressed={!panel} onClick={()=>{open(null);collapse(false);setTalk(false);}}><Icon name="map"/>行程工作台</button>
       {nav("历史版本","history")}{nav("个人记忆","memory")}
-      {nav("草稿检查器","edit")}{nav("数据与隐私","memory")}{nav("连接状态","swap")}
+      {nav("草稿检查器","edit")}{nav("数据与隐私","memory")}{nav("连接状态","swap")}{nav("模型设置","settings")}
       <span className="wx-example">{!current.id?"示例路线 · 未规划":current!==latest?"历史回看":"已确认 · V"+current.id}</span>
       {nav("角色分镜","film")}
       <button aria-pressed={reduced} disabled={systemMotion} onClick={()=>{play(false);toggle(!preference);}}>
@@ -403,9 +447,6 @@ function Desk({loginName,onLogout,campus:original}:Props) {
               <Conversation campus={campus} draft={editable} requests={requests}
                 adopt={next=>{setDraftOverride(next);setNote(next.note);setTalk(false);setPanel("编辑草稿");}}
               />
-              <h4>手动备注</h4>
-              <label>本次安排<textarea rows={2} value={note} onChange={e=>setNote(e.target.value)} maxLength={200}/></label>
-              {current.draft.note && <p>已保存备注 · {current.draft.note}</p>}
             </> : <>
               {unsupported && <div className="wx-state wx-m9-lock"><b>路线已锁定</b>普通草稿缺少校园字段，请先打开草稿检查器转换。</div>}
               <div className="wx-row wx-date"><h1>{current.draft.day.slice(5).replace("-","月")}日</h1>
@@ -454,6 +495,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
                   <strong>{p.name}</strong><small>{p.aliases.join(" / ")}</small></button>)}
               </>}
               {(panel==="草稿检查器"||panel==="数据与隐私"||panel==="连接状态") && <M9Panel campus={campus} refresh={next=>{setCampus(next);setDraftOverride(undefined);}} connection={connection} setConnection={setConnection}/>}
+              {panel==="模型设置" && <ModelSettings/>}
               {panel==="节点详情" && place && <>
                 <Details route={route} place={place} seek={jump}/>
                 <button className="wx-block" onClick={()=>open(null)}>返回当前路线</button>
