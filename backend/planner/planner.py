@@ -192,7 +192,7 @@ class _PlanningStop(Exception):
         self.status = status
 
 
-def _preferred_route(graph: GraphSnapshot, edge_ids: tuple[str, ...]) -> RouteResult | None:
+def _preferred_route(graph: GraphSnapshot, edge_ids: tuple[str, ...], departure_time: int | None = None) -> RouteResult | None:
     if not edge_ids:
         return None
     by_id = {edge.edge_id: edge for edge in graph.edges}
@@ -207,18 +207,46 @@ def _preferred_route(graph: GraphSnapshot, edge_ids: tuple[str, ...]) -> RouteRe
     if any(edge.status == "closed" or edge.availability_intervals == () for edge in edges):
         return None
     for edge in edges:
-        if edge.status == "unknown" or edge.time_dependent:
+        if edge.status == "unknown":
             return RouteResult(False, status="data_gap", reason=f"unverified preferred edge {edge.edge_id}")
+    if departure_time is None:
+        if any(edge.time_dependent for edge in edges):
+            return RouteResult(False, status="data_gap", reason="preferred route requires departure time")
+        departure_time = 0
+    current_ticks = departure_time * 5000
+    initial_ticks = current_ticks
+    wait_segments: list[tuple[str, int, int]] = []
+    for edge in edges:
+        if edge.time_dependent:
+            candidate = None
+            for window_start, window_end in edge.availability_intervals or ():
+                start = max(current_ticks, window_start * 5000)
+                if start + edge.travel_ticks <= window_end * 5000:
+                    candidate = start
+                    break
+            if candidate is None:
+                return RouteResult(False, status="unreachable", reason=f"preferred edge unavailable: {edge.edge_id}")
+            if candidate > current_ticks:
+                if not graph.nodes[edge.from_node].allows_waiting:
+                    return RouteResult(False, status="unreachable", reason=f"cannot wait at {edge.from_node}")
+                wait_segments.append((edge.from_node,
+                                      rounded_seconds(current_ticks - initial_ticks),
+                                      rounded_seconds(candidate - initial_ticks)))
+                current_ticks = candidate
+        current_ticks += edge.travel_ticks
     return RouteResult(True, (edges[0].from_node,) + tuple(edge.to_node for edge in edges), tuple(edge_ids),
-                       sum(edge.length_mm for edge in edges), rounded_seconds(sum(edge.travel_ticks for edge in edges)),
-                       graph.snapshot_id)
+                       sum(edge.length_mm for edge in edges), rounded_seconds(current_ticks - initial_ticks),
+                       graph.snapshot_id,
+                       wait_seconds=sum(end - begin for _, begin, end in wait_segments),
+                       wait_segments=tuple(wait_segments))
 
 
 def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) -> PlanResult:
     checkpoint()
     graph = request.graph
-    preferred = _preferred_route(graph, request.preferred_route or request.route_preferences)
-    if preferred is not None and not preferred.reachable:
+    preferred = _preferred_route(graph, request.preferred_route or request.route_preferences,
+                                 request.earliest_start)
+    if preferred is not None and preferred.status == "data_gap":
         return PlanResult("data_gap", reasons=(preferred.reason,))
     for endpoint in (request.start, request.destination):
         if endpoint is None:
@@ -254,17 +282,19 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
     data_gap_reasons: set[str] = set()
 
     @lru_cache(maxsize=None)
-    def routes_for(start: str, end: str) -> tuple[tuple[RouteResult, int], ...]:
+    def routes_for(start: str, end: str, departure_time: int) -> tuple[tuple[RouteResult, int], ...]:
         # Each option carries its preference penalty. Later constraints may
         # require the faster leg even if this stop alone has ample slack.
-        direct = dijkstra(graph, start, end, checkpoint=checkpoint)
-        if (preferred and direct.reachable and direct.edge_path
-                and preferred.edge_path != direct.edge_path
-                and preferred.node_path[0] == direct.node_path[0]
-                and preferred.node_path[-1] == direct.node_path[-1]
+        direct = dijkstra(graph, start, end, checkpoint=checkpoint, departure_time=departure_time)
+        preferred_here = _preferred_route(graph, request.preferred_route or request.route_preferences,
+                                          departure_time)
+        if (preferred_here and preferred_here.reachable and direct.reachable and direct.edge_path
+                and preferred_here.edge_path != direct.edge_path
+                and preferred_here.node_path[0] == direct.node_path[0]
+                and preferred_here.node_path[-1] == direct.node_path[-1]
                 and (request.max_detour_seconds is None or
-                     preferred.duration_seconds <= direct.duration_seconds + request.max_detour_seconds)):
-            return ((preferred, 0), (direct, 1))
+                     preferred_here.duration_seconds <= direct.duration_seconds + request.max_detour_seconds)):
+            return ((preferred_here, 0), (direct, 1))
         return ((direct, 0),)
 
     def failure(label: str, route: RouteResult) -> None:
@@ -285,11 +315,19 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
     def travel(c: _Candidate, end: str, route: RouteResult, penalty: int) -> _Candidate:
         arrival = c.now + route.duration_seconds
         steps = c.steps[:]
+        for node_id, wait_start, wait_end in route.wait_segments:
+            if wait_end > wait_start:
+                steps.append(PlanStep("wait", None, node_id, node_id,
+                                      c.now + wait_start, c.now + wait_end,
+                                      duration_seconds=wait_end - wait_start))
         if route.edge_path:
-            steps.append(PlanStep("travel", None, c.place, end, c.now, arrival,
-                                  route.edge_path, route.node_path, route.duration_seconds))
+            travel_start = c.now + route.wait_seconds
+            steps.append(PlanStep("travel", None, c.place, end, travel_start, arrival,
+                                  route.edge_path, route.node_path,
+                                  route.duration_seconds - route.wait_seconds))
         return _Candidate(steps, c.selected[:], arrival, end, c.distance + route.distance_mm,
-                          c.travel + route.duration_seconds, c.wait, c.preference_misses + penalty)
+                          c.travel + route.duration_seconds - route.wait_seconds,
+                          c.wait + route.wait_seconds, c.preference_misses + penalty)
 
     def execute(c: _Candidate, task: PlannerTask, route: RouteResult, penalty: int) -> _Candidate | None:
         if not route.reachable:
@@ -365,7 +403,7 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
         if request.destination is None:
             consider(c, utility)
             return
-        for route, penalty in routes_for(c.place, request.destination):
+        for route, penalty in routes_for(c.place, request.destination, c.now):
             if not route.reachable:
                 failure("destination", route)
                 continue
@@ -394,7 +432,7 @@ def _deterministic_plan(request: PlanRequest, checkpoint: Callable[[], None]) ->
                 if mask & required == required:
                     finish(c, utility)
                 for i, task in choices:
-                    for route, penalty in routes_for(c.place, task.location_id):
+                    for route, penalty in routes_for(c.place, task.location_id, c.now):
                         nxt = execute(c, task, route, penalty)
                         if nxt is None:
                             continue

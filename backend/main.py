@@ -569,6 +569,71 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/v1/health/details")
+def health_details(session: SessionUser = Depends(current_session)) -> dict[str, object]:
+    """Return authenticated, non-sensitive readiness diagnostics."""
+    del session
+    store = get_store()
+    try:
+        settings = ModelSettings.from_env()
+        model_status = "configured" if settings.configured else "not_configured"
+    except Exception:
+        # Keep malformed environment diagnostics stable and free of details.
+        model_status = "invalid"
+
+    if isinstance(store, MemoryStore):
+        if model_status == "invalid":
+            raise ApiError(503, "not_ready", "服务尚未就绪")
+        return {
+            "status": "ok",
+            "checks": {
+                "database": "memory",
+                "vector": "not_checked",
+                "campus": "not_checked",
+                "model": model_status,
+            },
+            "migrations": [],
+        }
+
+    try:
+        with store.connect() as db:
+            database_row = db.execute("SELECT 1").fetchone()
+            vector_row = db.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')"
+            ).fetchone()
+            campus_row = db.execute(
+                "SELECT 1 FROM spaces WHERE space_id = 'campus' "
+                "AND default_snapshot_id IS NOT NULL"
+            ).fetchone()
+            snapshot = read_snapshot(db, "campus")
+            migration_rows = db.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+    except Exception as exc:
+        # Do not expose driver, host or SQL details in this diagnostic route.
+        logging.getLogger(__name__).warning(
+            "health details check failed: %s", type(exc).__name__
+        )
+        raise ApiError(503, "not_ready", "服务尚未就绪") from exc
+
+    database_ok = bool(database_row)
+    vector_ok = bool(vector_row and vector_row[0])
+    campus_ok = bool(campus_row and snapshot)
+    migrations = sorted(str(row[0]) for row in migration_rows if row and row[0])
+    if not database_ok or not vector_ok or not campus_ok or model_status == "invalid":
+        raise ApiError(503, "not_ready", "服务尚未就绪")
+    return {
+        "status": "ok",
+        "checks": {
+            "database": "ok",
+            "vector": "ok",
+            "campus": "ok",
+            "model": model_status,
+        },
+        "migrations": migrations,
+    }
+
+
 @app.get("/api/v1/model/config")
 def model_config(session: SessionUser = Depends(current_session)) -> dict[str, object]:
     """Expose safe model metadata so the UI can explain model availability."""

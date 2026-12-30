@@ -117,6 +117,8 @@ class RouteResult:
     snapshot_id: str | None = None
     status: str = "reachable"  # reachable, unreachable, data_gap
     reason: str | None = None
+    wait_seconds: int = 0
+    wait_segments: tuple[tuple[str, int, int], ...] = ()
 
     @classmethod
     def unreachable(cls, reason: str = "no open path") -> "RouteResult":
@@ -165,7 +167,14 @@ class GraphSnapshot:
         return tuple(sorted((e for e in self.edges if e.from_node == node_id), key=lambda e: e.edge_id))
 
 
-def dijkstra(graph: GraphSnapshot, start: str, goal: str, *, checkpoint: Callable[[], None] | None = None) -> RouteResult:
+def dijkstra(
+    graph: GraphSnapshot,
+    start: str,
+    goal: str,
+    *,
+    checkpoint: Callable[[], None] | None = None,
+    departure_time: int | None = None,
+) -> RouteResult:
     """Return the stable shortest route between node or location identifiers.
 
     Cost is exact travel time, with distance as a secondary metric. Equal
@@ -179,20 +188,31 @@ def dijkstra(graph: GraphSnapshot, start: str, goal: str, *, checkpoint: Callabl
         return RouteResult(False, status="data_gap", reason=str(exc))
     if start_node == goal_node:
         return RouteResult(True, (start_node,), (), 0, 0, graph.snapshot_id)
-    # (duration, distance, edge sequence, node sequence, node)
-    heap: list[tuple[int, int, tuple[str, ...], tuple[str, ...], str]] = [(0, 0, (), (start_node,), start_node)]
+    if departure_time is not None and (type(departure_time) is not int or not 0 <= departure_time <= 86400):
+        raise ValueError("departure_time must be a second within one day")
+    timed = departure_time is not None
+    initial_ticks = (departure_time or 0) * TICKS_PER_SECOND
+    # (arrival ticks, distance, edge sequence, node sequence, wait segments, node)
+    heap: list[tuple[int, int, tuple[str, ...], tuple[str, ...], tuple[tuple[str, int, int], ...], str]] = [
+        (initial_ticks, 0, (), (start_node,), (), start_node)
+    ]
     best: dict[str, tuple[int, int, tuple[str, ...], tuple[str, ...]]] = {}
     unknown_outcome = False
     while heap:
         if checkpoint is not None:
             checkpoint()
-        duration, distance, edge_seq, node_seq, node = heappop(heap)
-        signature = (duration, distance, edge_seq, node_seq)
+        arrival_ticks, distance, edge_seq, node_seq, wait_segments, node = heappop(heap)
+        signature = (arrival_ticks, distance, edge_seq, node_seq)
         if node in best and signature >= best[node]:
             continue
         best[node] = signature
         if node == goal_node:
-            return RouteResult(True, node_seq, edge_seq, distance, rounded_seconds(duration), graph.snapshot_id)
+            wait_seconds = sum(end - begin for _, begin, end in wait_segments)
+            return RouteResult(
+                True, node_seq, edge_seq, distance,
+                rounded_seconds(arrival_ticks - initial_ticks), graph.snapshot_id,
+                wait_seconds=wait_seconds, wait_segments=wait_segments,
+            )
         for edge in graph.outgoing(node):
             if edge.status == "closed":
                 continue
@@ -201,18 +221,40 @@ def dijkstra(graph: GraphSnapshot, start: str, goal: str, *, checkpoint: Callabl
                 continue
             if edge.availability_intervals == ():
                 continue
-            if edge.time_dependent:
+            if edge.time_dependent and not timed:
                 unknown_outcome = True
                 continue
+            depart_ticks = arrival_ticks
+            wait = None
+            if timed and edge.time_dependent:
+                windows = edge.availability_intervals or ()
+                for window_start, window_end in windows:
+                    candidate = max(arrival_ticks, window_start * TICKS_PER_SECOND)
+                    if candidate + edge.travel_ticks <= window_end * TICKS_PER_SECOND:
+                        depart_ticks = candidate
+                        wait = candidate - arrival_ticks
+                        break
+                else:
+                    continue
+                if wait and not graph.nodes[node].allows_waiting:
+                    continue
+            next_arrival = depart_ticks + edge.travel_ticks
+            next_wait_segments = wait_segments
+            if wait:
+                next_wait_segments = wait_segments + ((
+                    node,
+                    rounded_seconds(arrival_ticks - initial_ticks),
+                    rounded_seconds(depart_ticks - initial_ticks),
+                ),)
             next_sig = (
-                duration + edge.travel_ticks,
+                next_arrival,
                 distance + edge.length_mm,
                 edge_seq + (edge.edge_id,),
                 node_seq + (edge.to_node,),
             )
             old = best.get(edge.to_node)
             if old is None or next_sig < old:
-                heappush(heap, (*next_sig, edge.to_node))
+                heappush(heap, (*next_sig, next_wait_segments, edge.to_node))
     if unknown_outcome:
         return RouteResult(False, status="data_gap", reason="unknown edge may connect the requested places")
     return RouteResult.unreachable()

@@ -9,7 +9,7 @@ XINGXV 是为桌面浏览器设计的单日步行规划器。目标是让用户�
 安装 Docker 和 Compose v2。首次构建需联网获取镜像与依赖，无需单独安装 Node、Python、数据库或配置模型密钥。有仓库读取权限的用户可以执行以下命令。
 
 ```sh
-git clone --branch feature/campus-snapshots https://github.com/jkw-33/XINGXV.git
+git clone https://github.com/jkw-33/XINGXV.git
 cd XINGXV
 docker compose up -d --build
 docker compose ps
