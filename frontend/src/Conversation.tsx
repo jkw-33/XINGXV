@@ -55,6 +55,7 @@ export default function Conversation({campus,draft,requests,adopt}:{
   const active=useRef<AbortController|null>(null);
   const draftKey=JSON.stringify([draft.day,draft.start,draft.lunch,draft.minutes,draft.parcel,draft.note,draft.midway,draft.memoryId]);
   const latestDraftKey=useRef(draftKey);
+  const modelConfigured = campus.model !== "未配置" && campus.model !== "暂不可用";
   useEffect(()=>{latestDraftKey.current=draftKey;},[draftKey]);
   useEffect(()=>()=>active.current?.abort(),[]);
   async function submit() {
@@ -90,15 +91,18 @@ export default function Conversation({campus,draft,requests,adopt}:{
     adopt(next);
   }
   return <>
-    <p>{saved?"草稿 V"+saved.version:"新草稿"} · {draft.day}　{draft.start}　{draft.lunch} {draft.minutes} 分钟　{draft.parcel?"取件":"不取件"}</p>
+    <div className="wx-resolver-status" data-mode={consent && modelConfigured ? "model" : "local"} role="status">
+      <strong>解析方式</strong>
+      <span>{consent && modelConfigured ? "本次外发至已配置模型" : "默认本地解析"}</span>
+      <small>{consent && modelConfigured ? "仅当前消息外发，完成后自动恢复本地解析" : "消息留在本地，不需要配置模型"}</small>
+    </div>
     <label>想怎样调整行程？
       <textarea maxLength={4000} rows={3} disabled={pending} value={message}
         placeholder="例如，明天 09:45 出发，午饭去一食堂，不取件"
         onChange={e=>{setMessage(e.target.value);setResult(undefined);setChecked([]);setConsent(false);setError("");}}/>
     </label>
-    <small>默认本地解析。选用模型会将本次消息、已保存草稿摘要和候选地点发给硅基流动，可能产生费用。</small>
-    <label className="wx-check"><input type="checkbox" checked={consent} disabled={pending}
-      onChange={e=>setConsent(e.target.checked)}/>仅本次同意使用硅基流动</label>
+    <label className="wx-check"><input type="checkbox" checked={consent} disabled={pending||!modelConfigured}
+      onChange={e=>setConsent(e.target.checked)}/>仅本次打开模型外发{!modelConfigured && "（未配置，保持本地解析）"}</label>
     <button className="wx-primary" disabled={pending||!message.trim()} onClick={submit}>
       {pending?"正在解析…":consent?"发送至硅基流动":error?"本地重试":"本地解析"}</button>
     {error && <p role="alert">{error}</p>}
@@ -119,6 +123,5 @@ export default function Conversation({campus,draft,requests,adopt}:{
       <p>采纳后只修改编辑器，仍需手动保存和确认。</p>
       <button className="wx-primary" disabled={!checked.length||staleResult} onClick={accept}>采纳所选到草稿</button>
     </>}
-    <button onClick={()=>adopt(draft)}>手动编辑草稿</button>
   </>;
 }
