@@ -15,6 +15,7 @@
 | M1 | GET /model/config | 登录后返回 provider、configured、chat_model、embedding_model、embedding_dimensions，不返回密钥和网关地址 |
 | M4 | GET /workspace | 返回当前账户最近的校园日草稿、计划版本摘要和最新手动反馈，用于刷新恢复 |
 | M4 | POST /drafts，GET、PATCH /drafts/{id} | 新建、读取和按预期版本修改，返回缺项、有效条件、版本和确认摘要 |
+| M9 | DELETE /drafts/{id}、POST /drafts/{id}/restore | 账户内归档草稿与 30 秒恢复窗口。两者均带 operation_id，恢复还需对应归档操作 ID，窗口过期或账户不匹配时拒绝 |
 | M4 | POST /drafts/{id}/confirm-and-plan | 确认已展示的输入并启动一次规划，返回操作引用 |
 | M4 | GET /operations/{id}，POST /operations/{id}/cancel | 仅所有者可查进度或取消运算，终态不能被迟到结果覆盖 |
 | M4 | GET /plans/{id}/versions、/plans/{id}/versions/{version} | 按原快照读历史，返回路线、解释与风险 |

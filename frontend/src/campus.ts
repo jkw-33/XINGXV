@@ -193,6 +193,18 @@ export async function save(campus:Campus, draft:Draft, base:Saved|null) {
   return result.draft;
 }
 
+export async function archiveDraft(account:string, draftId:string, operationId:string) {
+  return apiFetch<{draft_id:string;status:string;previous_status:string}>("/drafts/"+encodeURIComponent(draftId), {
+    method:"DELETE", headers:{"X-XINGXV-Account":account}, body:JSON.stringify({operation_id:operationId}),
+  });
+}
+
+export async function restoreDraft(account:string, draftId:string, operationId:string, archiveOperationId:string) {
+  return apiFetch<{draft_id:string;status:string;restored:boolean}>("/drafts/"+encodeURIComponent(draftId)+"/restore", {
+    method:"POST", headers:{"X-XINGXV-Account":account}, body:JSON.stringify({operation_id:operationId,archive_operation_id:archiveOperationId}),
+  });
+}
+
 const recorded = new WeakMap<Campus,{progress_id:string;current_time:number}>();
 export async function replan(campus:Campus, time:string) {
   const [h,m] = time.split(":").map(Number);

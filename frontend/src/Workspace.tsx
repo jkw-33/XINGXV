@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import CampusMap from "./CampusMap";
 import { buildRoute, clock, duration, initial, meals, meters, sample, Timeline,
   type Draft, type Place, type Route } from "./Route";
-import { confirmSaved, fields, loadCampus, replan, save, type Campus, type Saved } from "./campus";
+import { archiveDraft, confirmSaved, fields, loadCampus, replan, restoreDraft, save, type Campus, type Saved } from "./campus";
 import { workspaceRequests } from "./workspaceRequests";
 import Conversation from "./Conversation";
 import Memories from "./Memories";
@@ -145,6 +145,8 @@ function M9Panel({campus,refresh,connection,setConnection}: {campus:Campus; refr
   const [message,setMessage]=useState("");
   const [exportState,setExportState]=useState<"idle"|"running"|"done"|"failed">("idle");
   const [deleteState,setDeleteState]=useState<"idle"|"running"|"done"|"failed">("idle");
+  const [archiveOperationId,setArchiveOperationId]=useState("");
+  const [undoUntil,setUndoUntil]=useState(0);
   const mapped:Draft = { ...initial, note:base?.title ?? "", lunch:campus.places.find(p=>p.name.includes("食堂"))?.name ?? initial.lunch };
   async function convert() {
     if (!base || !confirmed || busy) return;
@@ -176,8 +178,15 @@ function M9Panel({campus,refresh,connection,setConnection}: {campus:Campus; refr
   }
   async function remove() {
     if (!base || deleteState==="running") return;
-    setDeleteState("failed");
-    setMessage("当前后端未提供删除草稿接口，未发送删除请求，草稿仍保留。");
+    const operationId=crypto.randomUUID();
+    setDeleteState("running"); setMessage(""); setArchiveOperationId(operationId);
+    try { await archiveDraft(campus.account,base.draft_id,operationId); setDeleteState("done"); setUndoUntil(Date.now()+30000); setMessage("草稿已归档，30 秒内可撤销。"); }
+    catch (e) { setDeleteState("failed"); setMessage(e instanceof Error ? e.message+"。服务端未确认归档，草稿仍保留。" : "归档失败，草稿仍保留。"); }
+  }
+  async function undo() {
+    if (!base || !archiveOperationId || Date.now()>undoUntil) { setMessage("恢复窗口已过期，请重新创建草稿。"); return; }
+    try { await restoreDraft(campus.account,base.draft_id,crypto.randomUUID(),archiveOperationId); refresh(await loadCampus(campus.account)); setDeleteState("idle"); setMessage("草稿已恢复。"); }
+    catch (e) { setMessage(e instanceof Error ? e.message : "恢复失败，草稿仍保持归档。"); }
   }
   const checkStatus=unsupported ? "普通草稿" : "campus-day";
   return <div className="wx-m9">
@@ -192,7 +201,8 @@ function M9Panel({campus,refresh,connection,setConnection}: {campus:Campus; refr
     </section>
     <section className="wx-m9-card"><h3>数据与隐私</h3><p>数据去向　当前账号的草稿、已确认版本与记忆摘要。字段范围　日期、地点、任务、备注和记忆范围。保存时长　由账号会话与服务端版本保留策略决定。撤销路径　当前后端未提供草稿恢复接口，删除前请确认。</p>
       <button onClick={()=>void exportJson()} disabled={exportState==="running"}>{exportState==="running"?"导出中…":exportState==="done"?"已完成导出":"导出当前工作区 JSON"}</button><small>状态　{exportState==="failed"?"失败，未生成文件":exportState==="done"?"完成":"未开始"}</small>
-      <button className="wx-danger" onClick={()=>void remove()} disabled={!base||deleteState==="running"}>{deleteState==="running"?"删除中…":"删除草稿与关联记忆"}</button>
+      <button className="wx-danger" onClick={()=>void remove()} disabled={!base||deleteState==="running"}>{deleteState==="running"?"归档中…":"删除草稿与关联记忆"}</button>
+      {deleteState==="done" && <button onClick={()=>void undo()}>撤销归档（30 秒）</button>}
     </section>
     <section className="wx-m9-card"><h3>连接状态</h3><p>{connection==="disconnected"?"连接断开，编辑内容继续保留在本地。":connection==="recovering"?"正在检查服务与版本。":connection==="timeout"?"请求超时，未覆盖本地编辑。":"恢复后会比较本地与服务器版本，发现冲突时并排查看后再写入。"}</p><button className="wx-primary" onClick={()=>void checkConnection()} disabled={connection==="recovering"}>检查更新</button></section>
   </div>;

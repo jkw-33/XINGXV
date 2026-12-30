@@ -25,7 +25,7 @@ from starlette.exceptions import HTTPException
 from app.auth_guards import AuthRateLimiter, same_origin_write, secure_transport, source_address
 from app.campus import read_snapshot
 from app.intent import IntentRequest, model_error, model_propose, propose, resolve_draft
-from app.manual import ApiError, Change, Confirmation, Create, Edit, Progress, Replan, Write, snapshot as load_intent_snapshot
+from app.manual import ApiError, Change, Confirmation, Create, Edit, Progress, Replan, Restore, Write, snapshot as load_intent_snapshot
 from app.memory import (CandidateDecision, EmbeddingRequest, MemoryInput, MemorySearch,
                         _memory_action, claim_embedding, create_candidate, decide_candidate,
                         fail_embedding, finish_embedding, list_candidates, list_memories,
@@ -820,6 +820,16 @@ def create_draft(payload: Create, flow: Workflow = Depends(workflow)):
 def read_draft(draft_id: uuid.UUID, flow: Workflow = Depends(workflow)):
     with flow.store.connect() as db:
         return {"draft": latest(db, flow.uid, draft_id)}
+
+
+@app.delete("/api/v1/drafts/{draft_id}")
+def archive_draft(draft_id: uuid.UUID, payload: Write, flow: Workflow = Depends(workflow)):
+    return flow.archive_draft(draft_id, payload)
+
+
+@app.post("/api/v1/drafts/{draft_id}/restore")
+def restore_draft(draft_id: uuid.UUID, payload: Restore, flow: Workflow = Depends(workflow)):
+    return flow.restore_draft(draft_id, payload)
 
 
 @app.patch("/api/v1/drafts/{draft_id}")
