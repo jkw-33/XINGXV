@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 72" aria-hidden="true">
+
+<style>
+.rear { opacity:0 }
+#north:target ~ .turn .face, #back:target ~ .turn .face { opacity:0 }
+#north:target ~ .turn .rear, #back:target ~ .turn .rear { opacity:1 }
+@media (prefers-reduced-motion:no-preference) {
+  .moving:target ~ .turn .legA,.moving:target ~ .turn .legB {transform-origin:31px 52px;animation:step .32s ease-in-out infinite alternate}
+  .moving:target ~ .turn .legB {animation-delay:-.32s}
+  .moving:target ~ .turn .torso {animation:bob .32s ease-in-out infinite alternate}
+  :target:not(#back) ~ .turn .tail {transform-origin:27px 47px;animation:wave 1.5s ease-in-out infinite alternate}
+  :target:not(#back) ~ .turn .eyes {transform-origin:30px 32px;animation:blink 4s linear infinite}
+}
+@keyframes step {from{transform:rotate(-23deg)}to{transform:rotate(24deg)}}
+@keyframes wave {to{transform:rotate(-13deg)}}
+@keyframes bob {to{transform:translateY(-2px)}}
+@keyframes blink {0%,94%,98%,100%{transform:scaleY(1)}96%{transform:scaleY(.04)}}
+</style>
+<g id="walk" class="moving"/><g id="north" class="moving"/><g id="idle"/><g id="back"/>
+<ellipse cx="31" cy="65" rx="18" ry="4" fill="#0e54454a"/>
+<g class="turn" stroke="#6c3626" stroke-width="1.8" stroke-linejoin="round">
+<path class="legA" d="M23 52q-5 17 6 11l1-11" fill="#5f4334"/>
+<path class="legB" d="M37 53q-5 15 7 10v-10" fill="#5f4334"/>
+<g class="torso">
+<g class="tail">
+<path d="M26 57Q3 66 4 38Q18 40 26 57" fill="#f88b39"/>
+<path d="M5 51Q3 45 4 38L14 42L10 44L11 50Z" fill="#fff5dc" stroke="none"/>
+</g>
+<path d="M23 39Q12 57 24 59H42Q53 58 41 39Z" fill="#f58238"/>
+<rect x="13" y="39" width="13" height="16" rx="4" fill="#23746c"/>
+<path d="M26 56Q29 40 40 47L43 57Z" fill="#fff3cd" stroke="none"/>
+<path d="M21 43L37 46L28 53L23 48Z" fill="#1d9783"/>
+<path d="M11 29Q8 18 13 5Q24 9 28 15Q32 14 38 15Q42 9 54 6Q57 18 54 29C65 50 1 50 11 29Z" fill="#ff953c"/>
+<path d="M14 21L15 11L23 17ZM43 17L52 11L51 22Z" stroke="none" fill="#ba542d"/>
+<g class="face" stroke="none">
+<path d="M11 32Q22 26 34 35Q46 26 54 32C54 47 11 47 11 32" fill="#fff7e4"/>
+<g class="eyes" fill="#38291e">
+<ellipse cx="26" cy="29" rx="2.3" ry="3.3"/>
+<ellipse cx="45" cy="29" rx="2.3" ry="3.3"/>
+</g>
+<path d="M32 34Q35 32 38 34Q36 39 32 34" fill="#402921"/>
+<path d="M30 37q5 4 10 0" fill="none" stroke="#592e1c" stroke-width="1.2"/>
+<path fill="#fff6bd" d="M34 16L36 20L40 21L36 23L34 26L32 23L28 21L32 20Z"/>
+</g>
+<rect class="rear" x="23" y="40" width="21" height="17" rx="5" fill="#238e80"/>
+</g>
+</g>
+</svg>

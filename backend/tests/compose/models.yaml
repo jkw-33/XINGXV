@@ -1,0 +1,37 @@
+# Overlay for check_models.py only. The API and fixture have no external route.
+networks:
+  default:
+    internal: true
+  browser: {}
+
+configs:
+  model-check:
+    content: xingxv-offline-fixture
+
+services:
+  web:
+    networks: [default, browser]
+    configs:
+      - source: model-check
+        target: /usr/share/nginx/html/model-check.txt
+  api:
+    depends_on:
+      model-fixture:
+        condition: service_started
+    environment:
+      SILICONFLOW_API_KEY: local-synthetic-only
+      SILICONFLOW_BASE_URL: http://model-fixture:9000/v1
+      XINGXV_LLM_MODEL_ID: offline/deepseek-ai/DeepSeek-V4-Flash
+      XINGXV_EMBEDDING_MODEL_ID: offline/Qwen/Qwen3-Embedding-8B
+      XINGXV_EMBEDDING_VERSION: offline-v1
+      XINGXV_EMBEDDING_DIMENSIONS: "4096"
+      XINGXV_MODEL_MAX_RETRIES: "0"
+      XINGXV_MODEL_TIMEOUT_SECONDS: "5"
+      NO_PROXY: "*"
+  model-fixture:
+    image: python:3.12-slim-bookworm
+    user: "10001:10001"
+    read_only: true
+    command: ["python", "-B", "/fixture.py"]
+    volumes:
+      - ./backend/tests/compose/model_fixture.py:/fixture.py:ro

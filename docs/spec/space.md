@@ -26,3 +26,31 @@
 2. 已核实可走的连通分量与已知隔离区可显式共存。待核实的连接不能参与计算，也不能单凭未知连接断言无解。区分明确关闭、开放未知和无需开放限制。
 3. 发布不可变包后原子切换数据库默认指针。回滚只改指针，保留原数据与渲染资源。同一实体跨快照沿用 ID，不得把已移除 ID 分配给其他地点。地点消失时重新校验偏好并提示用户。
 4. M2 证据含有效加载、A/B 分别读取与回滚、损坏包拒绝、宿舍区连通、环湖不穿水面及标定往返测试。
+
+## M2 纯 Python 实现
+
+`backend/planner/space.py` 提供无数据库、无 HTTP、无系统时钟的 `GraphSnapshot`、`Node`、`Edge`、`Location` 与 `dijkstra`。快照使用本地平面坐标和有向边。每个地点只有一个 `arrival_node`。边保存 `edge_id`、折线几何、整数毫米长度、耗时、耗时来源和 `snapshot_id`。`closed` 边不会参与计算，`unknown` 边在可能影响结论时返回 `data_gap`。
+
+`dijkstra(graph, start, goal)` 返回节点序列、边序列、毫米距离、整数秒耗时和 `reachable`、`unreachable` 或 `data_gap` 状态。堆排序以耗时、距离、边 ID 序列、节点 ID 序列稳定决胜。`route_matrix` 对输入地点 ID 排序后逐对计算，重复输入得到相同结果。
+
+### 本地候选数据
+
+[校园样例](../../spaces/campus/m2_snapshot.json) 使用 `schema_version = 1`、空间 `campus`、规范 UUID 字符串 `snapshot_id` 和独立的 `source.version`。当前版本 `m2-002` 是脱敏测试数据。道路连接和开放条件都是样例约定，不代表实地核实结果。参考图仅用于对齐，运行时不解析插画。
+
+- `locations` 数组中每项都有 `location_id`、`name`、`aliases`、`category`、`label`、`arrival_node` 和 `status`。每个到达节点只分给一个地点。主教学楼用 `main-teaching-building`，别名含“主教”。“食堂”匹配三个候选，“宿舍”匹配 1 至 10 号宿舍楼。星月湖的标签在湖面，到达点位于西岸 (641, 603)。
+- 样例统一使用 `access` 声明所有日期、日内 [0, 86400) 可进入且允许恰好闭馆时离场，来源为 `machine_fixture`。地点和道路分别保存静态 `status`。加载器拒绝不支持的分时规则，不能据此推断真实营业时间。
+- 北门 `north-gate` (516, 51) 经北环路口 (516, 63) 到主教学楼北侧 (516, 105)。`calibration.basis_length_units` 为 54，`basis_nodes` 和 `basis_edges` 按去程排列。两段为 44444 和 155556 毫米，往返各 200000 毫米、120 秒。估算边的 `travel_time_seconds` 是单独走该边时向上取整的秒数。寻路时每毫米累计 3/5000 秒，整段结束才向上取整，避免把两段的 27 和 94 秒直接相加。
+- 样例中每条路有独立反向边。环湖路保留四段岸边折线，转向必须经过路网节点。候选校验使用当前布局中湖岸二次曲线控制点的凸包作为保守禁区，逐线段检查是否触及禁区或穿过已建模目的建筑的占地区域。此检查可能排除贴岸小路，不覆盖全校其他建筑。
+
+[加载器](../../backend/planner/loader.py) 的 `load_snapshot(raw: dict) -> GraphSnapshot` 只接受上述静态候选格式，检查字段、引用、几何、代价、双向标定及必要地点往返可达性，失败抛出带文件与字段或实体信息的 `ValueError`。返回对象与输入字典分离，可在内存中同时读取多个版本。本地运行 `python -m unittest discover -s backend/tests/planner` 检查样例和坏包。
+
+## 实例内发布与固定版本
+
+Compose 的 campus 初始化任务使用独立角色，读取只读的校园目录。每个 JSON 对应一个同名 `.sha256` 文件，摘要基于按键名排序、紧凑分隔、保留非 ASCII 字符的 UTF-8 JSON，忽略排版及换行。摘要用于发现意外改动，目录须由部署者维护。发布前检查摘要、路网与已有地点类别。相同快照 ID 不得绑定新内容。同类地点仍须人工核对实体身份。当前包只提供几何、标签与通行约定，正式展示资源待审稿。
+
+启动只在无默认指针时选取内置包。通过校验的内容、版本、发布时间与摘要写入数据库，普通用户只有读权限。发布新包时使用新 UUID，并同步更新每条边的归属，保留旧版。管理员将候选文件放在本地校园目录后可显式运行以下命令，替换文件名或已发布 UUID。回滚不改写历史包，重启不覆盖已选版本。
+
+    docker compose run --rm --no-deps campus python -m app.campus --publish /campus/candidate.json
+    docker compose run --rm --no-deps campus python -m app.campus --activate 35263238-bd89-4a21-8305-cd90f505fe74
+
+[数据库实测](../../backend/tests/database/test_snapshots.py) 覆盖 A/B 发布与固定读取、回滚、重复初始化、损坏包和错误引用。每次读取核对存储内容与版本摘要，指针切换和发布同事务提交。
