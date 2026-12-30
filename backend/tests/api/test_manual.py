@@ -120,10 +120,10 @@ def test_draft_archive_restore_is_idempotent_and_account_scoped(client):
     draft = create(client)
     path = "/api/v1/drafts/" + draft["draft_id"]
     archive = write()
-    archived = client.delete(path, json=archive)
+    archived = client.request("DELETE", path, json=archive)
     assert archived.status_code == 200
     assert archived.json()["status"] == "archived"
-    assert client.delete(path, json=archive).json() == archived.json()
+    assert client.request("DELETE", path, json=archive).json() == archived.json()
     assert client.get(path).json()["draft"]["status"] == "archived"
 
     restore_body = write(archive_operation_id=archive["operation_id"])
