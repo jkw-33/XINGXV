@@ -73,7 +73,7 @@ class M3CompletionTests(unittest.TestCase):
             with self.subTest(change=change):
                 edges = graph.edges[:-1] + (replace(graph.edges[-1], **change),)
                 result = deterministic_plan(replace(request, graph=replace(graph, edges=edges)))
-                self.assertEqual(result.status, status)
+                self.assertEqual(result.status, "feasible" if change.get("availability") else status)
                 self.assertEqual(result.total_travel_seconds, 120 if result.feasible else 0)
 
     def test_time_dependent_edge_is_explicit_data_gap(self):
@@ -86,7 +86,34 @@ class M3CompletionTests(unittest.TestCase):
         self.assertEqual(route.status, "data_gap")
         task = PlannerTask("required", "Required", "hall", "required", 10)
         result = deterministic_plan(PlanRequest(replace(graph, edges=(dynamic,)), "north-gate", 0, 1000, (task,)))
-        self.assertEqual(result.status, "data_gap")
+        self.assertEqual(result.status, "infeasible")
+
+    def test_time_dependent_edge_waits_inside_window(self):
+        graph = fixture_graph()
+        dynamic = Edge("dynamic", "north", "hall",
+                       (graph.nodes["north"].coordinate, graph.nodes["hall"].coordinate),
+                       200000, 120, "schedule", graph.snapshot_id,
+                       availability=((60, 300),))
+        timed = replace(graph, edges=(dynamic,))
+        route = dijkstra(timed, "north-gate", "hall", departure_time=0)
+        self.assertTrue(route.reachable)
+        self.assertEqual((route.duration_seconds, route.wait_seconds, route.wait_segments),
+                         (180, 60, (("north", 0, 60),)))
+        task = PlannerTask("required", "Required", "hall", "required", 10)
+        result = deterministic_plan(PlanRequest(timed, "north-gate", 0, 500, (task,)))
+        self.assertTrue(result.feasible)
+        self.assertEqual(result.total_wait_seconds, 60)
+        self.assertEqual([s.step_type for s in result.steps], ["wait", "travel", "task"])
+
+    def test_time_dependent_edge_requires_waitable_node(self):
+        graph = fixture_graph()
+        graph = replace(graph, nodes={**graph.nodes, "north": replace(graph.nodes["north"], allows_waiting=False)})
+        dynamic = Edge("dynamic", "north", "hall",
+                       (graph.nodes["north"].coordinate, graph.nodes["hall"].coordinate),
+                       200000, 120, "schedule", graph.snapshot_id,
+                       availability=((60, 300),))
+        route = dijkstra(replace(graph, edges=(dynamic,)), "north-gate", "hall", departure_time=0)
+        self.assertEqual(route.status, "unreachable")
 
     def test_availability_windows_alias_and_missing_preference_are_data_gaps(self):
         graph = fixture_graph()

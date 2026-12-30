@@ -15,6 +15,7 @@ type Document = {content:Content;title:string|null;memory_impact?:{memory_id:str
 export type Saved = Document & {
   draft_id:string; version:number; input_digest:string; snapshot_id:string; status:string;
 };
+export type DraftCheck = {kind:"campus-day"|"unsupported";source:string;missing:string[];type:string};
 type Index = {
   draft:Saved|null;
   plan:{plan_id:string;items:{version:number}[]}|null;
@@ -30,7 +31,7 @@ type Operation = {operation_id:string;status:string;result?:{code?:string;plan_i
 export type Version = {id:number;draft:Draft;route:Route|null};
 export type Campus = {
   account:string; snapshot:Snapshot; places:Place[]; index:Index; versions:Version[];
-  model:string;
+  model:string; draftCheck?:DraftCheck;
 };
 
 function scoped<T>(account:string, path:string) {
@@ -137,9 +138,17 @@ export async function loadCampus(account:string):Promise<Campus> {
   });
   const config = await api.modelConfig().catch(()=>null);
   const model = config?.configured ? config.chat_model : config ? "未配置" : "暂不可用";
-  // Validate before mounting Desk so an incomplete API-created draft can be
-  // reported by the connection screen instead of crashing React during render.
-  if (index.draft) fields(index.draft,places);
+  // Keep unsupported drafts visible to the checker. The route workspace stays
+  // locked until the user explicitly maps and confirms a campus-day draft.
+  let draftCheck: DraftCheck | undefined;
+  if (index.draft) {
+    const template = (index.draft.content as Content & {template?:string}).template;
+    if (template !== "campus-day") {
+      const content = index.draft.content as unknown as Record<string, unknown>;
+      const missing = ["space_type", "place_id", "route"].filter(key => !(key in content));
+      draftCheck = {kind:"unsupported",type:template || "普通草稿",source:"接口草稿",missing};
+    } else fields(index.draft,places);
+  }
   const binding = index.draft?.memory_impact?.[0];
   if (index.draft && binding) {
     // A deleted/disabled preference stays in the frozen plan, but must not
@@ -157,7 +166,7 @@ export async function loadCampus(account:string):Promise<Campus> {
       versions.push(present(result,places,snapshot));
     }
   }
-  return {account,snapshot,places,index,versions,model};
+  return {account,snapshot,places,index,versions,model,draftCheck};
 }
 
 export async function save(campus:Campus, draft:Draft, base:Saved|null) {
@@ -182,6 +191,18 @@ export async function save(campus:Campus, draft:Draft, base:Saved|null) {
       {...body,expected_version:base.version},"PATCH")
     : await write<{draft:Saved}>(campus,campus.account,"/drafts",{...body,snapshot_id:campus.snapshot.snapshot_id});
   return result.draft;
+}
+
+export async function archiveDraft(account:string, draftId:string, operationId:string) {
+  return apiFetch<{draft_id:string;status:string;previous_status:string}>("/drafts/"+encodeURIComponent(draftId), {
+    method:"DELETE", headers:{"X-XINGXV-Account":account}, body:JSON.stringify({operation_id:operationId}),
+  });
+}
+
+export async function restoreDraft(account:string, draftId:string, operationId:string, archiveOperationId:string) {
+  return apiFetch<{draft_id:string;status:string;restored:boolean}>("/drafts/"+encodeURIComponent(draftId)+"/restore", {
+    method:"POST", headers:{"X-XINGXV-Account":account}, body:JSON.stringify({operation_id:operationId,archive_operation_id:archiveOperationId}),
+  });
 }
 
 const recorded = new WeakMap<Campus,{progress_id:string;current_time:number}>();

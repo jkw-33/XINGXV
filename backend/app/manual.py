@@ -55,6 +55,10 @@ class Write(Input):
     operation_id: UUID
 
 
+class Restore(Write):
+    archive_operation_id: UUID
+
+
 class Change(Write):
     expected_version: Positive
 

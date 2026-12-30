@@ -10,10 +10,12 @@
 | --- | --- | --- |
 | M1 | POST /auth/register、/auth/login、/auth/logout | 注册、建立或撤销会话。响应不得泄漏凭据，认证令牌不作业务幂等缓存 |
 | M1 | GET、PATCH /me，POST /me/password | 读取及修改本人资料，核对旧口令后改密 |
+| M9 | GET /health/details | 需要会话的非敏感就绪诊断，不返回账户、凭据、数据库地址或模型网关地址 |
 | M2 | GET /spaces、/spaces/{id}/snapshots/{snapshot_id}、/places | 默认快照、指定版本、地点候选与开放规则来源，查询明确空间和快照 |
 | M1 | GET /model/config | 登录后返回 provider、configured、chat_model、embedding_model、embedding_dimensions，不返回密钥和网关地址 |
 | M4 | GET /workspace | 返回当前账户最近的校园日草稿、计划版本摘要和最新手动反馈，用于刷新恢复 |
 | M4 | POST /drafts，GET、PATCH /drafts/{id} | 新建、读取和按预期版本修改，返回缺项、有效条件、版本和确认摘要 |
+| M9 | DELETE /drafts/{id}、POST /drafts/{id}/restore | 账户内归档草稿与 30 秒恢复窗口。两者均带 operation_id，恢复还需对应归档操作 ID，窗口过期或账户不匹配时拒绝 |
 | M4 | POST /drafts/{id}/confirm-and-plan | 确认已展示的输入并启动一次规划，返回操作引用 |
 | M4 | GET /operations/{id}，POST /operations/{id}/cancel | 仅所有者可查进度或取消运算，终态不能被迟到结果覆盖 |
 | M4 | GET /plans/{id}/versions、/plans/{id}/versions/{version} | 按原快照读历史，返回路线、解释与风险 |
@@ -24,6 +26,8 @@
 | M6 | POST /memories/search、/memories/{id}/embed | 按账户搜索或为已确认记忆生成向量 |
 
 ## 校园只读接口
+
+`GET /health` 是公开的最小基础就绪检查，仅返回 `{"status":"ok"}` 或稳定的 `503 not_ready` 错误。`GET /health/details` 需要有效会话，返回数据库、pgvector、校园快照、模型配置状态和已应用迁移版本。它只返回状态枚举和迁移版本，不返回账户资料、密码哈希、数据库连接串、API 密钥、模型网关地址或底层异常。内存存储用于本地测试时，数据库报告为 `memory`，向量和校园检查报告为 `not_checked`。数据库、向量扩展或校园快照未就绪时，接口统一返回 `503 not_ready`。
 
 以下路径使用统一前缀，均须登录。通过 `GET /spaces` 枚举空间，`GET /spaces/campus` 取得默认 snapshot_id、snapshot_version、时区、发布时间与包摘要。后续请求显式携带该版本，避免默认指针变化影响同次读取。
 

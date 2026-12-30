@@ -116,6 +116,24 @@ def test_no_model_edit_progress_replan_and_history(client):
     assert client.get(base + "/versions/1").json() == old
 
 
+def test_draft_archive_restore_is_idempotent_and_account_scoped(client):
+    draft = create(client)
+    path = "/api/v1/drafts/" + draft["draft_id"]
+    archive = write()
+    archived = client.request("DELETE", path, json=archive)
+    assert archived.status_code == 200
+    assert archived.json()["status"] == "archived"
+    assert client.request("DELETE", path, json=archive).json() == archived.json()
+    assert client.get(path).json()["draft"]["status"] == "archived"
+
+    restore_body = write(archive_operation_id=archive["operation_id"])
+    restored = client.post(path + "/restore", json=restore_body)
+    assert restored.status_code == 200
+    assert restored.json() == {"draft_id": draft["draft_id"], "status": "editing", "restored": True}
+    replay = client.post(path + "/restore", json=restore_body)
+    assert replay.status_code == 200 and replay.json() == restored.json()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_concurrent_confirmation_and_late_result(client, monkeypatch, cancel):
     draft = create(client)

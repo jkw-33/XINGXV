@@ -116,19 +116,19 @@ export function sample(route: Route, time: number) {
   return { x, y, west, north, scene, now, part, ended: time >= route.total };
 }
 
-export function Timeline({ route, scene, onStop }: {
-  route: Route; scene: Scene; onStop: (index: number, cue: number) => void;
+export function Timeline({ route, scene, onStop, locked }: {
+  route: Route; scene: Scene; onStop: (index: number, cue: number) => void; locked?: boolean;
 }) {
   return <div className="wx-stops">
     {route.stops.map((s, i) => {
       const here = i === scene.index;
       const leg = route.scenes.find(a => a.index === i - 1 && a.leg);
       return <div key={s.place.place_id}>
-        {s.leg && leg && <button className="wx-leg" aria-current={scene === leg}
+        {s.leg && leg && <button className="wx-leg" disabled={locked} aria-disabled={locked || undefined} aria-current={scene === leg}
           onClick={() => onStop(i, leg.start)}>
           {meters(s.leg.mm)} · {duration(s.leg.seconds)} <span>›</span>
         </button>}
-        <button className="wx-stop" aria-current={here ? "step" : undefined}
+        <button className="wx-stop" disabled={locked} aria-disabled={locked || undefined} aria-current={here ? "step" : undefined}
           data-past={i < scene.index} onClick={() => onStop(i, s.cue)}>
           <time>{clock(s.arrive)}</time><b>{i+1}</b>
           <span><strong>{s.place.name}</strong>

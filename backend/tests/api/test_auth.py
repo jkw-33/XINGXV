@@ -91,6 +91,103 @@ def test_model_can_be_unconfigured_and_manual_space_read_still_works(client, mon
     assert client.get("/api/v1/spaces").json()["items"] == [{"space_id": "campus"}]
 
 
+def test_health_details_requires_session_and_is_non_sensitive(client, monkeypatch):
+    monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
+    assert_error(client.get("/api/v1/health/details"), 401, "unauthenticated", "health")
+
+    assert register(client, "alice").status_code == 201
+    response = client.get("/api/v1/health/details")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["checks"] == {
+        "database": "memory",
+        "vector": "not_checked",
+        "campus": "not_checked",
+        "model": "not_configured",
+    }
+    assert body["migrations"] == []
+    assert "password" not in response.text.lower()
+    assert "siliconflow_api_key" not in response.text.lower()
+    assert "database_url" not in response.text.lower()
+
+    alice = body
+    client.cookies.clear()
+    assert register(client, "bob").status_code == 201
+    bob = client.get("/api/v1/health/details").json()
+    assert bob == alice
+    assert "user_id" not in bob
+
+
+def test_health_details_database_failure_is_stable_and_sanitized(client, monkeypatch):
+    assert register(client, "alice").status_code == 201
+    memory = main.get_store()
+
+    class BrokenStore:
+        def session_user(self, token_digest):
+            return memory.session_user(token_digest)
+
+        def connect(self):
+            raise OSError("postgres://secret-user:secret-password@db/xingxv")
+
+    monkeypatch.setattr(main, "get_store", lambda: BrokenStore())
+    response = client.get("/api/v1/health/details")
+    assert_error(response, 503, "not_ready", "health", True)
+    assert "secret-password" not in response.text
+    assert "postgres://" not in response.text
+
+
+def test_health_details_postgres_migrations_are_sorted(client, monkeypatch):
+    assert register(client, "alice").status_code == 201
+    memory = main.get_store()
+
+    class Result:
+        def __init__(self, row=None, rows=None):
+            self.row = row
+            self.rows = rows or []
+
+        def fetchone(self):
+            return self.row
+
+        def fetchall(self):
+            return self.rows
+
+    class Database:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, query):
+            if query == "SELECT 1":
+                return Result((1,))
+            if "pg_extension" in query:
+                return Result((True,))
+            if "default_snapshot_id" in query:
+                return Result((1,))
+            if "schema_migrations" in query:
+                return Result(rows=[("005_memory_privacy",), ("001_initial",), ("003_m4_versions",)])
+            raise AssertionError(query)
+
+    class FakeStore:
+        def session_user(self, token_digest):
+            return memory.session_user(token_digest)
+
+        def connect(self):
+            return Database()
+
+    monkeypatch.setattr(main, "get_store", lambda: FakeStore())
+    monkeypatch.setattr(main, "read_snapshot", lambda db, space_id: {"snapshot_id": "snapshot"})
+    response = client.get("/api/v1/health/details")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["checks"]["database"] == "ok"
+    assert body["checks"]["vector"] == "ok"
+    assert body["checks"]["campus"] == "ok"
+    assert body["migrations"] == ["001_initial", "003_m4_versions", "005_memory_privacy"]
+
+
 def assert_error(response, status, code, stage="auth", retryable=False):
     assert response.status_code == status
     error = response.json()["error"]

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import date
 import logging
+from time import time
 from uuid import uuid4
 
 import psycopg
@@ -252,6 +253,56 @@ class Workflow:
             else:
                 result = self.plan_change(db, action, target, head, payload)
             claim(db, uid, oid, action, target, fingerprint, result)
+            return result
+
+    def archive_draft(self, did, payload):
+        uid, oid = self.uid, payload.operation_id
+        fingerprint = digest(["draft.archive", str(did)])
+        with self.write() as db:
+            draft = latest(db, uid, did)
+            replay = operation(db, uid, oid, fingerprint)
+            if replay:
+                return replay["result"]
+            if draft["status"] == "archived":
+                raise ApiError(409, "draft_archived", "草稿已归档")
+            previous = draft["status"]
+            db.execute(
+                "UPDATE drafts SET status='archived',updated_at=clock_timestamp() "
+                "WHERE user_id=%s AND draft_id=%s", (uid, did)
+            )
+            result = {"draft_id": str(did), "status": "archived", "previous_status": previous}
+            claim(db, uid, oid, "draft.archive", did, fingerprint, result)
+            return result
+
+    def restore_draft(self, did, payload):
+        uid, oid = self.uid, payload.operation_id
+        fingerprint = digest(["draft.restore", str(did), str(payload.archive_operation_id)])
+        with self.write() as db:
+            draft = latest(db, uid, did)
+            replay = operation(db, uid, oid, fingerprint)
+            if replay:
+                return replay["result"]
+            archive = db.execute(
+                """SELECT completed_at,result FROM operations
+                   WHERE user_id=%s AND operation_id=%s AND action='draft.archive'
+                     AND target_id=%s""", (uid, payload.archive_operation_id, did)
+            ).fetchone()
+            if not archive:
+                raise ApiError(404, "archive_not_found", "归档操作不存在")
+            completed_at, archive_result = archive
+            if not completed_at or (completed_at.timestamp() < time() - 30):
+                raise ApiError(409, "restore_window_expired", "草稿恢复窗口已过期")
+            if draft["status"] != "archived":
+                raise ApiError(409, "draft_not_archived", "草稿当前未归档")
+            previous = archive_result.get("previous_status", "editing") if archive_result else "editing"
+            if previous not in {"editing", "confirmed"}:
+                previous = "editing"
+            db.execute(
+                "UPDATE drafts SET status=%s,updated_at=clock_timestamp() "
+                "WHERE user_id=%s AND draft_id=%s", (previous, uid, did)
+            )
+            result = {"draft_id": str(did), "status": previous, "restored": True}
+            claim(db, uid, oid, "draft.restore", did, fingerprint, result)
             return result
 
     def plan_change(self, db, action, pid, head, payload):
