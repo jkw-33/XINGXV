@@ -41,6 +41,8 @@ jobs:
           # the repository or test output.
           api_password="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
           publisher_password="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          echo "::add-mask::$api_password"
+          echo "::add-mask::$publisher_password"
           sudo install -d -m 700 /client /publisher
           printf '%s\n' "$api_password" | sudo tee /client/password >/dev/null
           printf '%s\n' "$publisher_password" | sudo tee /publisher/password >/dev/null
@@ -69,3 +71,32 @@ jobs:
         run: npm ci --prefix frontend --no-audit --no-fund
       - name: Build frontend
         run: npm --prefix frontend run build
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SILICONFLOW_API_KEY: ''
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install HTTP client
+        run: python -m pip install httpx==0.28.1
+      - name: Check account isolation and manual planning
+        run: |
+          docker compose -p manual up -d --build
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:8080/api/v1/health
+          python backend/tests/compose/check_accounts.py 8080
+          python backend/tests/compose/check_manual.py 8080
+      - name: Check offline model review, memory and planning
+        run: |
+          XINGXV_PORT=18085 docker compose -p offline -f compose.yaml -f backend/tests/compose/models.yaml up -d --build
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:18085/api/v1/health
+          python backend/tests/compose/check_models.py 18085
+      - name: Clean up synthetic deployments
+        if: always()
+        run: |
+          docker compose -p offline -f compose.yaml -f backend/tests/compose/models.yaml down -v
+          docker compose -p manual down -v

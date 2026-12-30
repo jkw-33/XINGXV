@@ -164,25 +164,87 @@ def test_semantic_search_degrades_without_key(client, monkeypatch):
     assert response.json()["vector_search"] == "not_configured"
 
 
-def test_invalid_embedding_is_rejected_without_publishing(client, monkeypatch):
+@pytest.fixture
+def memory_id(client):
     _, row = candidate(client)
-    accepted = client.post(f"/api/v1/memory-candidates/{row['candidate_id']}/confirm",
-                           json={"operation_id": str(uuid4())}).json()["memory"]
+    return client.post(f"/api/v1/memory-candidates/{row['candidate_id']}/confirm",
+                       json={"operation_id": str(uuid4())}).json()["memory"]["memory_id"]
 
-    class BadEmbeddingGateway:
-        configured = True
-        settings = type("Settings", (), {"embedding_model": "Qwen/test", "embedding_dimensions": 4096})()
 
+def assert_no_embedding(memory_id):
+    with psycopg.connect(URL) as db:
+        assert db.execute("SELECT 1 FROM memory_embeddings WHERE memory_id=%s", (memory_id,)).fetchone() is None
+
+
+@pytest.mark.parametrize("failure", ["short", "zero", "nan", "provider"])
+def test_invalid_embedding_is_rejected_without_publishing(client, memory_id, monkeypatch, failure):
+    class BadEmbeddingGateway(FakeEmbeddingGateway):
         def embed(self, texts):
-            return [[0.0] * 10]
+            if failure == "provider":
+                raise main.ModelGatewayError("synthetic provider failure")
+            if failure == "short":
+                return [[1.0] * 10]
+            return [[float("nan") if failure == "nan" else 0.0] * 4096]
 
     monkeypatch.setattr(main, "SiliconFlowGateway", BadEmbeddingGateway)
     operation_id = str(uuid4())
-    response = client.post(f"/api/v1/memories/{accepted['memory_id']}/embed",
-                           json={"operation_id": operation_id})
+    path = f"/api/v1/memories/{memory_id}/embed"
+    response = client.post(path, json={"operation_id": operation_id})
     assert response.status_code == 503
-    assert response.json()["error"]["code"] == "embedding_invalid"
-    retry = client.post(f"/api/v1/memories/{accepted['memory_id']}/embed",
-                        json={"operation_id": operation_id})
+    expected = "embedding_unavailable" if failure == "provider" else "embedding_invalid"
+    assert response.json()["error"]["code"] == expected
+    retry = client.post(path, json={"operation_id": operation_id})
     assert retry.status_code == 409
     assert retry.json()["error"]["code"] == "operation_terminal"
+    assert_no_embedding(memory_id)
+
+    result = client.post("/api/v1/memories/search", json={"query": "cafeteria", "semantic": True})
+    assert result.status_code == 200
+    assert result.json()["vector_search"] == "unavailable"
+    hit, = result.json()["items"]
+    assert hit["memory_id"] == memory_id and hit["lexical_match"] and hit["similarity"] is None
+
+
+@pytest.mark.parametrize("action,status", [
+    ("cancel", "cancelled"), ("delete", "cancelled"), ("disable", "failed"), ("timeout", "timed_out"),
+])
+def test_late_embedding_is_discarded(client, memory_id, monkeypatch, action, status):
+    path = f"/api/v1/memories/{memory_id}"
+    operation_id = str(uuid4())
+    operation = f"/api/v1/operations/{operation_id}"
+
+    class DelayedGateway(FakeEmbeddingGateway):
+        def embed(self, texts):
+            assert client.get(operation).json()["status"] == "running"
+            if action == "timeout":
+                with psycopg.connect(URL) as db:
+                    db.execute("""UPDATE operations SET started_at=now()-interval '2 minutes'
+                                  WHERE operation_id=%s""", (operation_id,))
+                return super().embed(texts)
+            change = {"operation_id": str(uuid4())}
+            if action == "cancel":
+                response = client.post(operation + "/cancel", json=change)
+            elif action == "delete":
+                response = client.request("DELETE", path, json=change)
+            else:
+                response = client.post(path + "/disable", json=change)
+            assert response.status_code == 200
+            return super().embed(texts)
+
+    monkeypatch.setattr(main, "SiliconFlowGateway", DelayedGateway)
+    result = client.post(path + "/embed", json={"operation_id": operation_id})
+    assert result.status_code == 409
+    expected = "memory_changed" if action == "disable" else "operation_terminal"
+    assert result.json()["error"]["code"] == expected
+    assert client.get(operation).json()["status"] == status
+    assert_no_embedding(memory_id)
+
+
+@pytest.mark.parametrize("field", ["query", "entity_key", "space_id"])
+def test_search_rejects_nul_before_provider_call(client, monkeypatch, field):
+    monkeypatch.setattr(main, "SiliconFlowGateway", lambda: pytest.fail("Invalid input reached the gateway"))
+    body = {"semantic": True, "query": "lunch", field: "invalid\x00input"}
+    path = "/api/v1/memories/search"
+    for response in (client.post(path, json=body), client.get(path, params=body)):
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "invalid_request"

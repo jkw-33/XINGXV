@@ -19,7 +19,7 @@ from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatc
 from fastapi import Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.exceptions import HTTPException
 
 from app.auth_guards import AuthRateLimiter, same_origin_write, secure_transport, source_address
@@ -637,8 +637,12 @@ def search_memory_records(request: Request, query: str = "", status: str = "acti
     # Compatibility for existing clients. Never initiate a paid request via a browser link.
     if semantic and not same_origin_write(request):
         raise ApiError(403, "csrf_failed", "语义查询需同源请求")
-    return search_private(MemorySearch(query=query, space_id=space_id, entity_key=entity_key,
-                                       semantic=semantic, limit=max(1, min(limit, 50))), flow)
+    try:
+        payload = MemorySearch(query=query, space_id=space_id, entity_key=entity_key,
+                               semantic=semantic, limit=max(1, min(limit, 50)))
+    except ValidationError as exc:
+        raise ApiError(422, "invalid_request", "查询参数无效") from exc
+    return search_private(payload, flow)
 
 
 @app.post("/api/v1/memories/search")

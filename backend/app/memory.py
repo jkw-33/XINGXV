@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from app.manual import ApiError
+from app.workflow import operation
 from model_gateway import ModelGatewayError
 
 
@@ -41,8 +42,8 @@ class MemorySearch(BaseModel):
 
     query: str = Field(default="", max_length=500, pattern=r"^[^\x00]*$")
     semantic: StrictBool = False
-    space_id: str | None = None
-    entity_key: str | None = None
+    space_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"^[^\x00]+$")
+    entity_key: str | None = Field(default=None, min_length=1, max_length=200, pattern=r"^[^\x00]+$")
     limit: int = Field(default=20, ge=1, le=50)
 
 
@@ -139,7 +140,6 @@ def finish_embedding(db, user_id: str, memory_id: UUID, operation_id: UUID,
     if settings.embedding_dimensions != 4096:
         raise ModelGatewayError("embedding dimensions must be 4096")
     literal = _vector_literal(vector)
-    from app.workflow import operation
     op = operation(db, user_id, operation_id)
     if not op or op["status"] != "running":
         raise ApiError(409, "operation_terminal", "向量任务已终止")
@@ -161,6 +161,11 @@ def finish_embedding(db, user_id: str, memory_id: UUID, operation_id: UUID,
 
 
 def fail_embedding(db, user_id: str, operation_id: UUID, code: str) -> None:
+    # A late response rolls back finish_embedding's transaction, including any
+    # timeout it observed. Persist that deadline in this fresh transaction.
+    op = operation(db, user_id, operation_id)
+    if not op or op["status"] != "running":
+        return
     db.execute("UPDATE operations SET status='failed',result=%s,completed_at=clock_timestamp() "
                "WHERE user_id=%s AND operation_id=%s AND status='running'",
                (Jsonb({"code": code, "retryable": True}), user_id, operation_id))

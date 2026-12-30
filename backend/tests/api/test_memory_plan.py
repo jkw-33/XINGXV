@@ -3,6 +3,7 @@ import psycopg
 import pytest
 
 from test_manual import URL, client, confirm, count, database, register, write
+from app import workflow
 
 pytestmark = pytest.mark.skipif(not URL, reason="requires disposable DATABASE_URL")
 
@@ -27,6 +28,22 @@ def preference(api, *, place="canteen-1", scope=None):
                       json=write(content_sha256=pending["content_sha256"]))
     assert result.status_code == 200, result.text
     return result.json()["memory"]["memory_id"]
+
+
+def test_erasure_during_calculation_cancels_unpublished_plan(client, monkeypatch):
+    mid = preference(client)
+    draft = client.post("/api/v1/drafts", json=write(memory_id=mid, content=DAY)).json()["draft"]
+    run_plan = workflow.run_plan
+
+    def erase_before_publish(*args, **kwargs):
+        result = run_plan(*args, **kwargs)
+        assert client.request("DELETE", "/api/v1/memories/" + mid, json=write()).status_code == 200
+        return result
+
+    monkeypatch.setattr(workflow, "run_plan", erase_before_publish)
+    outcome = confirm(client, draft).json()
+    assert outcome["status"] == "cancelled" and outcome["result"]["code"] == "memory_changed"
+    assert count(draft) == 0
 
 
 def test_replan_requires_active_source_and_keeps_history(client):

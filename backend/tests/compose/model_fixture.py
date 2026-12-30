@@ -5,7 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 def reply(path, body):
     if path == "/v1/chat/completions":
-        assert body["model"] == "deepseek-ai/DeepSeek-V4-Flash"
+        assert body["model"] == "offline/deepseek-ai/DeepSeek-V4-Flash"
         facts = json.loads(body["messages"][-1]["content"])
         assert facts["message"] == "午饭去一食堂" and facts["draft"]["tasks"][-1]["location_id"] == "canteen-2"
         assert "private-note" not in json.dumps(body)
@@ -19,7 +19,7 @@ def reply(path, body):
         message = {"role": "assistant", "content": json.dumps(proposal)}
         return {"object": "chat.completion", "model": body["model"], "id": "fixture", "created": 1,
                 "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
-    assert path == "/v1/embeddings" and body["model"] == "Qwen/Qwen3-Embedding-8B"
+    assert path == "/v1/embeddings" and body["model"] == "offline/Qwen/Qwen3-Embedding-8B"
     assert body["dimensions"] == 4096 and body["encoding_format"] == "float"
     text, = body["input"]
     if text not in ("午间用餐", "运动场"):

@@ -355,6 +355,15 @@ class Workflow:
             if document["status"] not in {"feasible", "infeasible"}:
                 return finish(db, uid, oid, "failed", {
                     "code": document["status"], "retryable": True, "reasons": document.get("reasons", [])})
+            # The solver releases the account lock. A preference may have been
+            # disabled, replaced or erased before the result is ready.
+            for impact in draft.get("memory_impact", []):
+                try:
+                    live = lunch_impact(db, uid, data, draft["content"], impact["memory_id"])
+                except ApiError:
+                    live = None
+                if live != impact:
+                    return finish(db, uid, oid, "cancelled", {"code": "memory_changed"})
             try:
                 # A failed version insert must roll back the plan and leave
                 # the outer transaction usable for recording the failure.

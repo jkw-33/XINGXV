@@ -6,4 +6,4 @@ COPY main.py model_gateway.py .
 COPY app ./app
 COPY planner ./planner
 USER 10001:10001
-CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "-m", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
