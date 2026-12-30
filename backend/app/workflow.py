@@ -262,7 +262,7 @@ class Workflow:
             draft = latest(db, uid, did)
             replay = operation(db, uid, oid, fingerprint)
             if replay:
-                return replay
+                return replay["result"]
             if draft["status"] == "archived":
                 raise ApiError(409, "draft_archived", "草稿已归档")
             previous = draft["status"]
@@ -281,7 +281,7 @@ class Workflow:
             draft = latest(db, uid, did)
             replay = operation(db, uid, oid, fingerprint)
             if replay:
-                return replay
+                return replay["result"]
             archive = db.execute(
                 """SELECT completed_at,result FROM operations
                    WHERE user_id=%s AND operation_id=%s AND action='draft.archive'
