@@ -5,7 +5,7 @@ type Camera = Point & { scale: number };
 type Frame = ReturnType<typeof sample>;
 type MapProps = {
   places: Place[]; route: Route; frame: Frame; playing: boolean; reduced: boolean;
-  focus?: Place; onSelect: (p: Place) => void;
+  focus?: Place; onSelect: (p: Place) => void; locked?: boolean;
 };
 const bound = (x: number, min: number, max: number) => Math.max(min, Math.min(max, x));
 const limit = (v: Camera) => ({
@@ -15,8 +15,8 @@ const at = (p: Point, c: Camera, w: number, h: number) => ({
   x: (p.x - c.x) * c.scale + w / 2, y: (p.y - c.y) * c.scale + h / 2,
 });
 
-const Labels = memo(function Labels({ places, route, focus, onSelect, camera, w, h }: Pick<MapProps,
-  "places" | "route" | "focus" | "onSelect"> & {camera: Camera; w: number; h: number}) {
+const Labels = memo(function Labels({ places, route, focus, onSelect, locked, camera, w, h }: Pick<MapProps,
+  "places" | "route" | "focus" | "onSelect" | "locked"> & {camera: Camera; w: number; h: number}) {
   const stops = route.stops.map(s => s.place);
   const ordered = [...new Set([...(focus ? [focus] : []), ...stops, ...places])];
   const blocked: Point[] = [];
@@ -38,6 +38,7 @@ const Labels = memo(function Labels({ places, route, focus, onSelect, camera, w,
     if (!spot) return null;
     blocked.push(spot);
     return <button key={p.place_id} className="wx-poi" aria-label={"定位" + p.name}
+      disabled={locked} aria-disabled={locked || undefined} title={locked ? "普通草稿已锁定校园节点" : undefined}
       style={{left:spot.x,top:spot.y}} onClick={() => onSelect(p)}
       data-route={index >= 0} data-last={index === stops.length-1} aria-pressed={focus === p}>
       <span>{index >= 0 && <b>{index+1}</b>}{short ? p.name.split("号")[0] : p.name}</span>
@@ -45,7 +46,7 @@ const Labels = memo(function Labels({ places, route, focus, onSelect, camera, w,
   })}</>;
 });
 
-export default function CampusMap({places, route, frame, focus, playing, reduced, onSelect}: MapProps) {
+export default function CampusMap({places, route, frame, focus, playing, reduced, onSelect, locked}: MapProps) {
   const map = useRef<HTMLDivElement>(null);
   const drag = useRef<{id: number; x: number; y: number; camera: Camera} | null>(null);
   const [{w,h}, size] = useState({w: 800, h: 600});
@@ -151,7 +152,7 @@ export default function CampusMap({places, route, frame, focus, playing, reduced
             fill={p===focus?"#163934":stop?"#c3613d":"#598273"} stroke="#fff9eb" strokeWidth={stop?2.5:1}/>;
         })}
       </svg>
-      <Labels {...{places, route, focus, onSelect, camera,w,h}}/>
+      <Labels {...{places, route, focus, onSelect, locked, camera,w,h}}/>
       <img className="wx-fox" src={"/fox.svg?pose="+mode+"#"+mode} alt="小序" style={{
         left:fox.x,top:fox.y, transform:"translate(-50%,-91%) scaleX("+(frame.west?-1:1)+")",
       }}/>

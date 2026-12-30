@@ -253,13 +253,14 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const seek = useCallback((value:number) => {play(false);setTime(value);},[]);
   const open = useCallback((next:Panel | null) => {
     if (historical && (next==="个人记忆" || next==="编辑草稿" || next==="中途重排" || next==="新建行程")) return;
+    if (unsupported && next==="角色分镜") return;
     play(false);
     if (next && !inspector.current?.contains(document.activeElement)) opener.current = document.activeElement as HTMLElement;
     setPanel(next);
     if (next!=="节点详情") select(undefined);
     if (next==="查找地点") search("");
     if (!next) (opener.current?.isConnected ? opener.current : home.current)?.focus();
-  },[historical]);
+  },[historical,unsupported]);
   const focusPlace = useCallback((p:Place) => {select(p);open("节点详情");},[open]);
   function jump(cue:number) {open(null);seek(cue);}
   function change(next:Campus) {
@@ -355,9 +356,9 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const last = route.stops.at(-1)!;
 
   const nav = (title:Panel,icon:keyof typeof paths) =>
-    <button disabled={(unsat && title==="角色分镜") || (historical && title==="个人记忆")}
+    <button disabled={(unsat && title==="角色分镜") || (unsupported && title==="角色分镜") || (historical && title==="个人记忆")}
       aria-pressed={panel===title}
-      title={historical && title==="个人记忆" ? "历史版本只读，请回到当前版本" : unsat && title==="角色分镜" ? "请先在编辑器解决时间冲突" : undefined}
+      title={historical && title==="个人记忆" ? "历史版本只读，请回到当前版本" : unsupported && title==="角色分镜" ? "普通草稿已锁定校园分镜" : unsat && title==="角色分镜" ? "请先在编辑器解决时间冲突" : undefined}
       onClick={()=>open(panel===title?null:title)}><Icon name={icon}/>{title}</button>;
   return <section className="wx-shell" aria-label="校园路线工作区" data-reduced={reduced}>
     <header className="wx-header">
@@ -407,7 +408,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
                 <b>{(route.mm/1e6).toFixed(2)}</b> km　/　<b>{Math.floor(route.seconds/60)}</b> 分 {route.seconds%60} 秒
               </div>
               <div className="wx-row"><strong>时间轴</strong><small>{route.stops.length} 个地点 · 13:00 前结束</small></div>
-              <Timeline route={route} scene={scene} onStop={(i,cue)=>{seek(cue);focusPlace(route.stops[i].place);}}/>
+              <Timeline route={route} scene={scene} locked={unsupported} onStop={(i,cue)=>{seek(cue);focusPlace(route.stops[i].place);}}/>
               {current.draft.parcel && !route.stops.some(s=>s.place.place_id==="parcel-station") && <p>时间不足，未安排可选取件。</p>}
               </>}
               {editable.memoryId && <p>关联记忆 · 午饭地点偏好</p>}
@@ -431,7 +432,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
         </div>
         <div className="wx-split" data-open={!!panel} data-locked={unsupported}>
           <CampusMap places={places} route={route} frame={frame} playing={playing} reduced={reduced}
-            focus={place} onSelect={focusPlace}/>
+            focus={place} locked={unsupported} onSelect={focusPlace}/>
           {panel && <aside className="wx-inspector" tabIndex={-1} aria-label={panel} ref={inspector}>
             <div className="wx-row wx-title"><h2>{panel}</h2><button aria-label="关闭检查器" onClick={()=>open(null)}>×</button></div>
             <div key={panel} className="wx-content" data-editor={panel==="编辑草稿"||panel==="中途重排"}>
