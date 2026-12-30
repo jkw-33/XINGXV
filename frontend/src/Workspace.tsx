@@ -9,7 +9,7 @@ import Memories from "./Memories";
 import "./styles.css";
 
 type Props = { loginName: string; onLogout: () => void; campus: Campus };
-type Panel = "个人记忆" | "历史版本" | "角色分镜" | "查找地点" | "节点详情" | "编辑草稿" | "中途重排" | "新建行程" | "估算依据";
+type Panel = "个人记忆" | "历史版本" | "角色分镜" | "查找地点" | "节点详情" | "编辑草稿" | "中途重排" | "新建行程" | "估算依据" | "草稿检查器" | "数据与隐私" | "连接状态";
 
 const paths = {
   map: "M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16M15 5v16",
@@ -136,6 +136,68 @@ function Editor({campus,current,midway,newTrip,note,apply,refresh,cancel,onDraft
   </>;
 }
 
+function M9Panel({campus,refresh,connection,setConnection}: {campus:Campus; refresh:(next:Campus)=>void; connection:string; setConnection:(next:string)=>void}) {
+  const base=campus.index.draft;
+  const unsupported=campus.draftCheck?.kind==="unsupported";
+  const [mapping,setMapping]=useState(false);
+  const [confirmed,setConfirmed]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [message,setMessage]=useState("");
+  const [exportState,setExportState]=useState<"idle"|"running"|"done"|"failed">("idle");
+  const [deleteState,setDeleteState]=useState<"idle"|"running"|"done"|"failed">("idle");
+  const mapped:Draft = { ...initial, note:base?.title ?? "", lunch:campus.places.find(p=>p.name.includes("食堂"))?.name ?? initial.lunch };
+  async function convert() {
+    if (!base || !confirmed || busy) return;
+    setBusy(true); setMessage("");
+    try {
+      const saved=await save(campus,mapped,base);
+      refresh(await loadCampus(campus.account));
+      setMessage("已提交 campus-day 转换，请继续核对并确认规划。");
+      setConfirmed(false); setMapping(false); void saved;
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : "转换未完成，原草稿仍保留。");
+    } finally { setBusy(false); }
+  }
+  async function checkConnection() {
+    setConnection("recovering"); setMessage("正在检查更新，当前编辑已保留。");
+    try { const next=await loadCampus(campus.account); refresh(next); setConnection("connected"); setMessage("服务已恢复，已检查更新，未覆盖本地编辑。"); }
+    catch (e) { setConnection(e instanceof Error && e.message.includes("超时") ? "timeout" : "disconnected"); setMessage(e instanceof Error ? e.message : "检查更新失败"); }
+  }
+  async function exportJson() {
+    if (exportState==="running") return;
+    setExportState("running"); setMessage("");
+    try {
+      const memories=await workspaceRequests(campus.account).list(new AbortController().signal);
+      const payload={scope:"当前账号工作区",draft:base,versions:campus.versions.map(v=>({version:v.id,draft:v.draft})),memories:memories.records.map(m=>({memory_id:m.memory_id,memory_type:m.memory_type,value:m.value,scope:m.scope,status:m.status}))};
+      const blob=new Blob([JSON.stringify(payload,null,2)],{type:"application/json"});
+      const url=URL.createObjectURL(blob), link=document.createElement("a"); link.href=url; link.download="xingxv-workspace.json"; link.click(); URL.revokeObjectURL(url);
+      setExportState("done"); setMessage("JSON 已完成导出，仅包含当前账号工作区范围。");
+    } catch (e) { setExportState("failed"); setMessage(e instanceof Error ? e.message : "导出失败，未生成文件。"); }
+  }
+  async function remove() {
+    if (!base || deleteState==="running") return;
+    setDeleteState("failed");
+    setMessage("当前后端未提供删除草稿接口，未发送删除请求，草稿仍保留。");
+  }
+  const checkStatus=unsupported ? "普通草稿" : "campus-day";
+  return <div className="wx-m9">
+    <div className="wx-m9-status" data-state={connection}><b>{connection==="connected"?"服务已连接":connection==="recovering"?"正在恢复":connection==="timeout"?"请求超时":"服务已断开"}</b><span>保留本地编辑 · 恢复后先检查更新</span></div>
+    <section className="wx-m9-card"><small>草稿检查器 / 当前账号</small><h3>{unsupported?"这不是 campus-day":"当前草稿可用于 campus-day"}</h3>
+      <p>类型　<strong>{checkStatus}</strong>　来源　<strong>{campus.draftCheck?.source ?? "接口草稿"}</strong></p>
+      {unsupported ? <><p>缺少字段　<strong>{campus.draftCheck?.missing.join("、") || "space_type、place_id、route"}</strong></p><p className="wx-callout">校园路线、节点详情、播放和分镜已锁定。先展开字段映射，再进行二次确认。</p>
+        <button className="wx-primary" onClick={()=>setMapping(v=>!v)} disabled={!base}>{mapping?"收起字段映射":"展开字段映射"}</button>
+        {mapping && <div className="wx-mapping"><b>转换映射预览</b><p>start_time → earliest_start</p><p>午饭任务 → campus-day.tasks[].location_id</p><p>路线来源 → 当前校园快照 v{campus.snapshot.snapshot_version}</p><label className="wx-check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/>我已核对字段映射，允许提交转换</label><button disabled={!confirmed||busy} onClick={()=>void convert()}>{busy?"转换中…":"二次确认并转换"}</button></div>}
+      </> : <p className="wx-callout">非 campus-day 草稿会锁定校园路线、节点、播放和分镜。</p>}
+      {message && <p role="status" className="wx-m9-message">{message}</p>}
+    </section>
+    <section className="wx-m9-card"><h3>数据与隐私</h3><p>数据去向　当前账号的草稿、已确认版本与记忆摘要。字段范围　日期、地点、任务、备注和记忆范围。保存时长　由账号会话与服务端版本保留策略决定。撤销路径　当前后端未提供草稿恢复接口，删除前请确认。</p>
+      <button onClick={()=>void exportJson()} disabled={exportState==="running"}>{exportState==="running"?"导出中…":exportState==="done"?"已完成导出":"导出当前工作区 JSON"}</button><small>状态　{exportState==="failed"?"失败，未生成文件":exportState==="done"?"完成":"未开始"}</small>
+      <button className="wx-danger" onClick={()=>void remove()} disabled={!base||deleteState==="running"}>{deleteState==="running"?"删除中…":"删除草稿与关联记忆"}</button>
+    </section>
+    <section className="wx-m9-card"><h3>连接状态</h3><p>{connection==="disconnected"?"连接断开，编辑内容继续保留在本地。":connection==="recovering"?"正在检查服务与版本。":connection==="timeout"?"请求超时，未覆盖本地编辑。":"恢复后会比较本地与服务器版本，发现冲突时并排查看后再写入。"}</p><button className="wx-primary" onClick={()=>void checkConnection()} disabled={connection==="recovering"}>检查更新</button></section>
+  </div>;
+}
+
 export default function Workspace(props: Props) {
   // Reset all ephemeral state on account or campus changes.
   return <Desk key={JSON.stringify([props.loginName,props.campus.places])} {...props}/>;
@@ -143,6 +205,7 @@ export default function Workspace(props: Props) {
 
 function Desk({loginName,onLogout,campus:original}:Props) {
   const [campus,setCampus] = useState(original);
+  const [connection,setConnection] = useState("connected");
   const [draftOverride,setDraftOverride] = useState<Draft>();
   const {places,versions,index} = campus;
   const [compare,setCompare] = useState(0);
@@ -152,7 +215,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const historical = !!latest && current.id !== latest.id;
   const previous = versions.find(v=>v.id===compare) ?? versions.at(-2) ?? current;
   const [detachedMemoryIds,setDetachedMemoryIds] = useState<Set<string>>(()=>new Set());
-  const baseEditable = draftOverride ?? (index.draft ? fields(index.draft,places) : initial);
+  const baseEditable = draftOverride ?? (index.draft && !campus.draftCheck ? fields(index.draft,places) : initial);
   const editable = baseEditable.memoryId && detachedMemoryIds.has(baseEditable.memoryId)
     ? {...baseEditable,memoryId:undefined} : baseEditable;
   const requests = useMemo(() => workspaceRequests(campus.account), [campus.account]);
@@ -183,6 +246,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   const home = useRef<HTMLButtonElement>(null);
   const writable = useRef(true);
   writable.current=!historical;
+  const unsupported = campus.draftCheck?.kind === "unsupported";
   const total = typeof route === "string" ? 0 : route.total;
   const results = places.filter(p=>[p.name,...p.aliases].some(s=>s.toLowerCase().includes(query.trim().toLowerCase())));
 
@@ -219,16 +283,22 @@ function Desk({loginName,onLogout,campus:original}:Props) {
   }
   const togglePlay = useCallback(() => {
     if (!total) return;
-    if (unsat) return;
+    if (unsat || unsupported) return;
     if (time >= total) setTime(0);
     play(p=>!p);
-  },[time,total,unsat]);
+  },[time,total,unsat,unsupported]);
 
   useLayoutEffect(()=>{
     if (panel==="查找地点") searchInput.current?.focus();
     else if (panel) inspector.current?.focus();
     if (inspector.current) inspector.current.scrollTop=0;
   },[panel,place]);
+  useEffect(()=>{
+    const offline=()=>setConnection("disconnected");
+    const online=()=>setConnection("recovering");
+    window.addEventListener("offline",offline); window.addEventListener("online",online);
+    return ()=>{window.removeEventListener("offline",offline);window.removeEventListener("online",online);};
+  },[]);
   useEffect(()=>{
     const media=matchMedia("(prefers-reduced-motion: reduce)");
     const sync=()=>setSystem(media.matches);
@@ -297,6 +367,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
         <circle cx="32" cy="6" r="4.6" fill="#fc8348" stroke="white" strokeWidth="2"/></svg>XINGXV</strong>
       <button ref={home} aria-pressed={!panel} onClick={()=>{open(null);collapse(false);setTalk(false);}}><Icon name="map"/>行程工作台</button>
       {nav("历史版本","history")}{nav("个人记忆","memory")}
+      {nav("草稿检查器","edit")}{nav("数据与隐私","memory")}{nav("连接状态","swap")}
       <span className="wx-example">{!current.id?"示例路线 · 未规划":current!==latest?"历史回看":"已确认 · V"+current.id}</span>
       {nav("角色分镜","film")}
       <button aria-pressed={reduced} disabled={systemMotion} onClick={()=>{play(false);toggle(!preference);}}>
@@ -325,6 +396,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
               <label>本次安排<textarea rows={2} value={note} onChange={e=>setNote(e.target.value)} maxLength={200}/></label>
               {current.draft.note && <p>已保存备注 · {current.draft.note}</p>}
             </> : <>
+              {unsupported && <div className="wx-state wx-m9-lock"><b>路线已锁定</b>普通草稿缺少校园字段，请先打开草稿检查器转换。</div>}
               <div className="wx-row wx-date"><h1>{current.draft.day.slice(5).replace("-","月")}日</h1>
                 <button onClick={()=>open("历史版本")}>{current.id?"版本 V"+current.id:"示例"} ﹀</button></div>
               {unsat?<p role="alert">时间冲突，未生成路线。请提前出发或缩短午饭时间。</p>:<>
@@ -344,10 +416,10 @@ function Desk({loginName,onLogout,campus:original}:Props) {
           </div>
           {current.id && current!==latest ? <button onClick={()=>{view(0);jump(0);}}>回到当前版本</button> :
             index.draft?.status==="editing" && <button onClick={()=>open("编辑草稿")}>继续草稿 V{index.draft.version}</button>}
-          <button disabled={historical} onClick={()=>open("新建行程")}>新建行程</button>
+          <button disabled={historical||unsupported} onClick={()=>open("新建行程")}>新建行程</button>
           <div className="wx-pair wx-actions">
-            <button disabled={historical} onClick={()=>open("编辑草稿")}><Icon name="edit"/>编辑草稿</button>
-            <button className="wx-primary" disabled={historical||!latest?.route||editable.midway||index.draft?.status!=="confirmed"} onClick={()=>open("中途重排")}><Icon name="swap"/>中途重排</button>
+            <button disabled={historical||unsupported} onClick={()=>open("编辑草稿")}><Icon name="edit"/>编辑草稿</button>
+            <button className="wx-primary" disabled={historical||unsupported||!latest?.route||editable.midway||index.draft?.status!=="confirmed"} onClick={()=>open("中途重排")}><Icon name="swap"/>中途重排</button>
           </div>
         </>}
       </aside>
@@ -357,7 +429,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
           <small>空格 播放　 M 路线栏　 Esc 返回</small>
           <span>步行估算 · 非实时定位</span>
         </div>
-        <div className="wx-split" data-open={!!panel}>
+        <div className="wx-split" data-open={!!panel} data-locked={unsupported}>
           <CampusMap places={places} route={route} frame={frame} playing={playing} reduced={reduced}
             focus={place} onSelect={focusPlace}/>
           {panel && <aside className="wx-inspector" tabIndex={-1} aria-label={panel} ref={inspector}>
@@ -370,6 +442,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
                 {results.map(p=><button className="wx-result" key={p.place_id} onClick={()=>focusPlace(p)}>
                   <strong>{p.name}</strong><small>{p.aliases.join(" / ")}</small></button>)}
               </>}
+              {(panel==="草稿检查器"||panel==="数据与隐私"||panel==="连接状态") && <M9Panel campus={campus} refresh={next=>{setCampus(next);setDraftOverride(undefined);}} connection={connection} setConnection={setConnection}/>}
               {panel==="节点详情" && place && <>
                 <Details route={route} place={place} seek={jump}/>
                 <button className="wx-block" onClick={()=>open(null)}>返回当前路线</button>
@@ -417,7 +490,7 @@ function Desk({loginName,onLogout,campus:original}:Props) {
             </div>
           </aside>}
         </div>
-        <div className="wx-bottom" hidden={unsat} style={unsat?{display:"none"}:undefined}>
+        <div className="wx-bottom" hidden={unsat||unsupported} style={(unsat||unsupported)?{display:"none"}:undefined}>
           <div className="wx-row wx-key"><span>已预演</span><span>待预演</span><span>停留点</span>
             <small>分段压缩播放 · 不更新实际进度</small></div>
           <div className="wx-player">
